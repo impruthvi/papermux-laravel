@@ -69,6 +69,42 @@
 //! upload. Accepting an upload does not make an untrusted document safe to
 //! extract in process.
 //!
+//! # Storage disks
+//!
+//! Name a disk from the application's `config.filesystems` and an object key.
+//! PaperMux reads the object through Laravel's storage, so there is no need to
+//! download or copy it first:
+//!
+//! ```no_run
+//! use laravel::container::Inject;
+//! use papermux_laravel::{InputFormat, PaperMux};
+//!
+//! async fn summarize(papermux: Inject<PaperMux>) -> laravel::Result<String> {
+//!     let report = papermux
+//!         .disk("local", "reports/annual-report.pdf")
+//!         .markdown()
+//!         .await?;
+//!     // An opaque key names no format, so name it.
+//!     let contract = papermux
+//!         .disk("documents", "objects/8f2c41")
+//!         .format(InputFormat::Docx)
+//!         .max_input_bytes(5 * 1024 * 1024)
+//!         .markdown()
+//!         .await?;
+//!     Ok(format!("{report}\n\n{contract}"))
+//! }
+//! ```
+//!
+//! Nothing is looked up when the request is built. When an output is
+//! requested, the format is resolved from the hint or the key's extension
+//! (the object's stored content type is ignored). Only then is the disk
+//! resolved and the object opened as a stream. A reported size over the limit
+//! is rejected before any content is read. The stream itself is then cut off
+//! as soon as it passes the limit, so missing or understated metadata cannot
+//! bypass it. An undefined or misconfigured disk fails with
+//! [`PaperMuxError::DiskUnavailable`] and never falls back to the default
+//! disk.
+//!
 //! # Supported formats
 //!
 //! The default `anydoc` driver extracts Markdown from these

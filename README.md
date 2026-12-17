@@ -133,6 +133,40 @@ papermux
 
 **Security boundary.** Accepting an upload does not make it safe to extract. Engines run in process: the input size limit does not bound decompression or parser memory, and a native crash or abort in an engine takes down the process. Use upload extraction for trusted or controlled workloads, not arbitrary hostile documents.
 
+### Storage disks
+
+Name a disk from your `config.filesystems` and an object key. PaperMux reads the object through Laravel's storage, so there is no need to download it or write a local copy first:
+
+```rust
+let markdown = papermux
+    .disk("local", "reports/annual-report.pdf")
+    .markdown()
+    .await?;
+```
+
+The format comes from the key's extension. Objects stored under opaque keys need an explicit hint, and an endpoint can tighten the input size limit:
+
+```rust
+papermux
+    .disk("documents", "objects/8f2c41")
+    .format(InputFormat::Docx)
+    .max_input_bytes(5 * 1024 * 1024)
+    .markdown()
+    .await?
+```
+
+**Deferred and named.** Building a request stores only the disk name and key: no disk lookup, metadata request or read. When `markdown()` is awaited, PaperMux resolves the format first, so an unsupported extension never touches storage. It then resolves the disk with `laravel::storage::disk` and opens the object with `Disk::read_stream`. An undefined or misconfigured disk fails with `PaperMuxError::DiskUnavailable`. PaperMux never falls back to the default disk or another disk, and never retries.
+
+**Streaming within the limit.** The size Laravel reports when it opens the object is checked before any content is read. The stream itself then enforces the limit: each chunk is checked before it is copied, the buffer never grows past the limit, and the read stops as soon as the object passes it. Missing or understated metadata cannot bypass the limit, and partial or oversized content never reaches the engine. The engine needs the whole document in memory, so an accepted object is held once, up to the limit.
+
+**Untrusted metadata.** The key's extension is only a hint, and the object's stored content type is ignored. Content that contradicts the hint is rejected before parsing, as for every other source.
+
+**Failures.** A missing object is `SourceMissing`. An object that exists but cannot be read is `SourceUnreadable`, with only the I/O error kind kept: for example `PermissionDenied`, or `InvalidInput` for a key Laravel rejects, such as one with `..`. A stream that fails partway is also `SourceUnreadable`, and nothing read before the failure is parsed. Laravel's own storage error is discarded, so disk roots, buckets, keys and signed URLs never appear in PaperMux's errors or `Debug` output.
+
+**Security boundary.** A stored object is no safer to extract than an upload: engines run in process, and the input size limit does not bound decompression or parser memory. Extract objects from trusted or controlled sources only.
+
+**Verified backends.** PaperMux's tests run against Laravel's local disks, offline. PaperMux contains no storage client of its own: it uses whatever `Disk` Laravel resolves and respects that disk's own path rules, such as refusing keys outside a local disk's root. Laravel Rust also offers S3, Laravel Cloud and read-through disks behind the same API (S3 needs Laravel Rust's `s3` feature, enabled by your application). PaperMux does not test them and makes no further claims about them. Note that a read-through disk with promotion enabled copies an object found on its fallback to the primary, and Laravel does that before PaperMux sees the object or its size.
+
 ### Input size limit
 
 Every extraction accepts at most 25 MiB of source bytes (`PaperMux::DEFAULT_INPUT_SIZE_LIMIT`). An input exactly at the limit is accepted; one byte more fails with `PaperMuxError::InputTooLarge`. A request can lower the limit for itself, but never raise it:
@@ -158,6 +192,7 @@ The limit counts source bytes only. It does not bound decompression or parser me
 | `NeedsOcr` | 422 | PDF pages are scanned or image-only |
 | `ExtractionFailed` | 422 | Any other engine failure, such as a safety limit |
 | `DriverUnavailable` | 503 | No driver is compiled in |
-| `SourceMissing`, `SourceUnreadable` | 500 | The source does not exist or cannot be read, such as an upload whose temporary file was removed (`SourceUnreadable`) |
+| `DiskUnavailable` | 500 | The named storage disk is not configured, or its configuration is invalid |
+| `SourceMissing`, `SourceUnreadable` | 500 | The source does not exist or cannot be read, such as an upload whose temporary file was removed or a storage stream that failed partway (`SourceUnreadable`) |
 
 Engine failures are classified by AnyDoc's typed error, never by its message. Messages never include paths, engine output or document contents.

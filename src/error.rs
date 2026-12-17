@@ -16,12 +16,20 @@ pub enum PaperMuxError {
     SourceMissing,
 
     /// The source could not be read, including an upload whose temporary
-    /// file was removed or cannot be opened.
+    /// file was removed or cannot be opened, a storage key the disk rejects,
+    /// such as one leaving its root, and a storage stream that fails partway.
+    /// Only the I/O error kind is kept, never the storage error's message.
     #[error("The document source could not be read.")]
     SourceUnreadable {
         /// The kind of I/O failure.
         kind: std::io::ErrorKind,
     },
+
+    /// The named storage disk is not configured, or its configuration is
+    /// invalid, such as an S3 disk in a build without Laravel's `s3` feature.
+    /// PaperMux never falls back to another disk.
+    #[error("The storage disk is not available.")]
+    DiskUnavailable,
 
     /// The source has more bytes than the input size limit allows.
     #[error("The document exceeds the input size limit of {limit} bytes.")]
@@ -88,6 +96,31 @@ impl PaperMuxError {
             std::io::ErrorKind::NotFound => Self::SourceMissing,
             kind => Self::SourceUnreadable { kind },
         }
+    }
+
+    /// Classifies a failure to open a storage object.
+    pub(crate) fn from_storage(error: laravel::Error) -> Self {
+        if error.is::<laravel::storage::NotFound>() {
+            return Self::SourceMissing;
+        }
+        // A key the disk refuses, such as one leaving its root, names no
+        // object that could be read.
+        if error.is::<laravel::storage::InvalidPath>() {
+            return Self::SourceUnreadable {
+                kind: std::io::ErrorKind::InvalidInput,
+            };
+        }
+        Self::from_stream(error)
+    }
+
+    /// Classifies a failure while reading a storage object's stream. Only the
+    /// I/O error kind is kept: storage messages can name buckets, keys and
+    /// local paths.
+    pub(crate) fn from_stream(error: laravel::Error) -> Self {
+        let kind = error
+            .downcast_ref::<std::io::Error>()
+            .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
+        Self::SourceUnreadable { kind }
     }
 
     /// Reclassifies a failure to read an upload's temporary file. The upload

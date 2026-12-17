@@ -68,6 +68,30 @@ impl PaperMux {
         self.extraction(Source::Upload(file), None)
     }
 
+    /// Starts an extraction from an object on a named Laravel storage disk,
+    /// without downloading or storing it first.
+    ///
+    /// Only the names are kept until an output is requested. Then the disk is
+    /// resolved from the application's storage configuration, the object is
+    /// opened and its stream is read with the input size limit enforced, so an
+    /// oversized object is rejected without being buffered in full. A disk
+    /// that is not configured fails with
+    /// [`DiskUnavailable`](PaperMuxError::DiskUnavailable): there is no
+    /// fallback to the default disk.
+    ///
+    /// The format hint is inferred from the key's extension. Use
+    /// [`format`](Extraction::format) for objects stored under opaque keys.
+    /// The object's stored content type is ignored.
+    pub fn disk(&self, disk: impl Into<String>, key: impl Into<String>) -> Extraction {
+        self.extraction(
+            Source::Disk {
+                disk: disk.into(),
+                key: key.into(),
+            },
+            None,
+        )
+    }
+
     fn extraction(&self, source: Source, format: Option<InputFormat>) -> Extraction {
         Extraction {
             source,

@@ -77,3 +77,20 @@ async fn without_a_driver_an_upload_is_never_read(app: Application) {
     response.assert_ok();
     assert_eq!(response.text(), "DriverUnavailable");
 }
+
+#[laravel::test(app = create)]
+async fn without_a_driver_no_disk_is_resolved(app: Application) {
+    let papermux = app.resolve::<PaperMux>().await;
+
+    // An undefined disk would be reported unavailable if it were looked up.
+    let error = papermux
+        .disk("archive", "reports/absent.docx")
+        .markdown()
+        .await
+        .expect_err("no driver can extract it");
+
+    assert!(
+        matches!(error, PaperMuxError::DriverUnavailable),
+        "{error:?}"
+    );
+}
