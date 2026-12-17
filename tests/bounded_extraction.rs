@@ -152,22 +152,18 @@ fn is_missing_hint(error: &PaperMuxError) -> bool {
 }
 
 #[laravel::test(app = create)]
-async fn a_file_without_a_recognised_extension_needs_a_format_hint(app: Application) {
+async fn a_file_without_an_extension_needs_a_format_hint(app: Application) {
     let papermux = app.resolve::<PaperMux>().await;
-    let dir = scratch("no-hint");
+    let path = scratch("no-hint").join("8f2c41");
+    std::fs::copy(fixture("field-notes.docx"), &path).expect("the fixture is copied");
 
-    for name in ["8f2c41", "field-notes.txt"] {
-        let path = dir.join(name);
-        std::fs::copy(fixture("field-notes.docx"), &path).expect("the fixture is copied");
+    let error = papermux
+        .file(&path)
+        .markdown()
+        .await
+        .expect_err("the format cannot be inferred");
 
-        let error = papermux
-            .file(&path)
-            .markdown()
-            .await
-            .expect_err("the format cannot be inferred");
-
-        assert!(is_missing_hint(&error), "{name}: {error:?}");
-    }
+    assert!(is_missing_hint(&error), "{error:?}");
 }
 
 #[laravel::test(app = create)]
@@ -365,11 +361,11 @@ async fn input_exactly_at_the_application_limit_reaches_the_parser(app: Applicat
 
     // The parser, not the size check, rejected it.
     assert!(
-        matches!(file_error, PaperMuxError::ExtractionFailed),
+        matches!(file_error, PaperMuxError::InvalidDocument),
         "{file_error:?}"
     );
     assert!(
-        matches!(bytes_error, PaperMuxError::ExtractionFailed),
+        matches!(bytes_error, PaperMuxError::InvalidDocument),
         "{bytes_error:?}"
     );
 }

@@ -60,12 +60,16 @@ impl Source {
     }
 
     /// Resolves the format hint without touching the source.
+    ///
+    /// An explicit hint takes precedence, so a filename is consulted only
+    /// without one.
     fn format(&self, hint: Option<InputFormat>) -> Result<InputFormat, PaperMuxError> {
-        let inferred = match self {
-            Self::File(path) => InputFormat::from_path(path),
-            Self::Bytes(_) => None,
+        let format = match (hint, self) {
+            (Some(hint), _) => Some(hint),
+            (None, Self::File(path)) => InputFormat::from_path(path)?,
+            (None, Self::Bytes(_)) => None,
         };
-        hint.or(inferred).ok_or(PaperMuxError::InvalidInput {
+        format.ok_or(PaperMuxError::InvalidInput {
             reason: InvalidInputReason::FormatHintMissing,
         })
     }
