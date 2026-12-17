@@ -1,0 +1,21 @@
+[package]
+name = "papermux-laravel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "PaperMux for Laravel Rust: one API for extracting Markdown from documents across engines."
+license = "MIT"
+repository = "https://github.com/impruthvi/papermux-laravel"
+publish = false
+
+[lib]
+name = "papermux_laravel"
+
+[features]
+default = ["anydoc"]
+anydoc = ["dep:anydoc"]
+
+[dependencies]
+anydoc = { version = "0.2.5", optional = true }
+laravel-rust = { version = "0.4.0", default-features = false }
+thiserror = "2"
