@@ -30,6 +30,45 @@
 //! source bytes, which a request may lower but not raise. The limit does not
 //! bound decompression or parser memory.
 //!
+//! # Uploads
+//!
+//! Pass an uploaded file straight to [`PaperMux::upload`]. There is no need
+//! to store it first:
+//!
+//! ```no_run
+//! use laravel::container::Inject;
+//! use laravel::http::UploadedFile;
+//! use laravel::validation::Valid;
+//! use papermux_laravel::{InputFormat, PaperMux};
+//!
+//! #[laravel::input]
+//! #[validate(anyone)]
+//! struct ImportDocument {
+//!     #[validate(required)]
+//!     document: UploadedFile,
+//! }
+//!
+//! async fn import(
+//!     papermux: Inject<PaperMux>,
+//!     Valid(form): Valid<ImportDocument>,
+//! ) -> laravel::Result<String> {
+//!     Ok(papermux
+//!         .upload(form.document)
+//!         .format(InputFormat::Docx)
+//!         .max_input_bytes(5 * 1024 * 1024)
+//!         .markdown()
+//!         .await?)
+//! }
+//! ```
+//!
+//! The format hint comes from the client's filename unless named with
+//! [`Extraction::format`]. The name is never used as a path, and the
+//! client's content type is ignored. Laravel's `LimitUploads` (16 MiB by
+//! default) bounds the whole multipart form before the handler runs.
+//! PaperMux's input size limit then bounds the bytes it reads from the
+//! upload. Accepting an upload does not make an untrusted document safe to
+//! extract in process.
+//!
 //! # Supported formats
 //!
 //! The default `anydoc` driver extracts Markdown from these

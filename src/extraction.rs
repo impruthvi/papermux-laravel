@@ -1,6 +1,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use laravel::http::UploadedFile;
+
 use crate::driver;
 use crate::source::Source;
 use crate::{InputFormat, PaperMuxError};
@@ -37,6 +39,33 @@ impl PaperMux {
     /// no filename, so the format must be named.
     pub fn bytes(&self, bytes: impl Into<Vec<u8>>, format: InputFormat) -> Extraction {
         self.extraction(Source::Bytes(bytes.into()), Some(format))
+    }
+
+    /// Starts an extraction from an uploaded file, without storing it first.
+    ///
+    /// Laravel streams each upload to a temporary file. The extraction takes
+    /// a handle to that file, a cheap clone that shares it rather than
+    /// copying its bytes, and reads it only when an output is requested.
+    /// While the extraction holds the handle, the file stays in place, even
+    /// after the request's own handles are dropped. Laravel deletes it once
+    /// the last handle is gone, so nothing is left in application storage.
+    ///
+    /// The format hint is inferred from the extension of the name the client
+    /// sent. Use [`format`](Extraction::format) for uploads without a usable
+    /// extension. The client's name and content type are hints the client
+    /// controls: the name is never used as a path, the content type is
+    /// ignored, and content that detectably contradicts the format is
+    /// rejected before parsing.
+    ///
+    /// The input size limit is enforced against the bytes read, not the
+    /// upload's reported size. It is separate from Laravel's
+    /// `LimitUploads`, which bounds the whole multipart form before the
+    /// handler runs.
+    ///
+    /// Accepting an upload does not make it safe to extract: engines run in
+    /// process, so only extract uploads from trusted or controlled sources.
+    pub fn upload(&self, file: UploadedFile) -> Extraction {
+        self.extraction(Source::Upload(file), None)
     }
 
     fn extraction(&self, source: Source, format: Option<InputFormat>) -> Extraction {
@@ -79,8 +108,9 @@ impl fmt::Debug for Extraction {
 
 impl Extraction {
     /// Names the input format instead of inferring it from the filename, for
-    /// example for an object stored under an opaque key. The hint is not
-    /// trusted: content that detectably contradicts it is rejected.
+    /// example for an object stored under an opaque key or an upload without
+    /// an extension. The hint is not trusted: content that detectably
+    /// contradicts it is rejected.
     pub fn format(mut self, format: InputFormat) -> Self {
         self.format = Some(format);
         self

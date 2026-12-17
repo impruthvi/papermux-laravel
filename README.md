@@ -85,6 +85,54 @@ papermux.bytes(document, InputFormat::Docx).markdown().await?;
 
 The format is a hint, not proof. Content that detectably contradicts it, such as a PDF named `report.docx`, is rejected before parsing with `PaperMuxError::InvalidInput`. PaperMux checks the container signature (ZIP, OLE compound file, PDF or RTF header), and CSV is rejected if it opens with any of them. Several formats share a ZIP or OLE container, so a signature alone proves nothing: the AnyDoc driver also checks the identity the container declares, so a workbook named `.docx` or a presentation named `.xls` is caught too. A bare ZIP archive declares no document identity and is rejected by the parser as `InvalidDocument`. PaperMux does not try to identify arbitrary content. An explicit hint takes precedence over the filename.
 
+### Uploaded files
+
+Pass a Laravel `UploadedFile` straight to `upload`. There is no need to store it on a disk first:
+
+```rust
+use laravel::container::Inject;
+use laravel::http::UploadedFile;
+use laravel::http::middleware::LimitUploads;
+use laravel::validation::Valid;
+use papermux_laravel::{InputFormat, PaperMux};
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct ImportDocument {
+    #[validate(required)]
+    document: UploadedFile,
+}
+
+pub async fn import(
+    papermux: Inject<PaperMux>,
+    Valid(form): Valid<ImportDocument>,
+) -> laravel::Result<String> {
+    Ok(papermux.upload(form.document).markdown().await?)
+}
+
+// routes: Laravel's form limit must admit the largest upload you accept.
+route.post("/imports", import).middleware(LimitUploads::megabytes(26));
+```
+
+Name the format for uploads without a usable extension, and lower the input size limit for a stricter endpoint:
+
+```rust
+papermux
+    .upload(form.document)
+    .format(InputFormat::Docx)
+    .max_input_bytes(5 * 1024 * 1024)
+    .markdown()
+    .await?
+```
+
+**Ownership and lifetime.** Laravel streams each upload to a temporary file and deletes it once the request and every clone of the `UploadedFile` are done with it. `upload` takes the handle by value. Cloning it is cheap and shares the file without copying it, so pass `file.clone()` if the handler still needs the upload. The extraction keeps the temporary file alive until it has been read, even if it runs on another task. Nothing is read until `markdown()` is awaited, and PaperMux writes no temporary file or storage object of its own. Once the extraction and the request are dropped, Laravel cleans up as usual.
+
+**Client metadata is untrusted.** Only the extension of the client's filename is used, as a format hint. The name is never used as a path, and the client's content type is ignored. Content that contradicts the hint is rejected before parsing, as for every other source.
+
+**Two separate limits.** Laravel's `LimitUploads` middleware (16 MiB by default) bounds the whole multipart form while it arrives, before your handler runs, and fails with its own `413`. PaperMux's input size limit (25 MiB by default, or lower per extraction) bounds the bytes it reads from the upload's temporary file. It is checked against those bytes, not the upload's reported size. To accept uploads near PaperMux's limit, raise `LimitUploads` on the route. Raising it does not raise PaperMux's limit.
+
+**Security boundary.** Accepting an upload does not make it safe to extract. Engines run in process: the input size limit does not bound decompression or parser memory, and a native crash or abort in an engine takes down the process. Use upload extraction for trusted or controlled workloads, not arbitrary hostile documents.
+
 ### Input size limit
 
 Every extraction accepts at most 25 MiB of source bytes (`PaperMux::DEFAULT_INPUT_SIZE_LIMIT`). An input exactly at the limit is accepted; one byte more fails with `PaperMuxError::InputTooLarge`. A request can lower the limit for itself, but never raise it:
@@ -110,6 +158,6 @@ The limit counts source bytes only. It does not bound decompression or parser me
 | `NeedsOcr` | 422 | PDF pages are scanned or image-only |
 | `ExtractionFailed` | 422 | Any other engine failure, such as a safety limit |
 | `DriverUnavailable` | 503 | No driver is compiled in |
-| `SourceMissing`, `SourceUnreadable` | 500 | The source does not exist or cannot be read |
+| `SourceMissing`, `SourceUnreadable` | 500 | The source does not exist or cannot be read, such as an upload whose temporary file was removed (`SourceUnreadable`) |
 
 Engine failures are classified by AnyDoc's typed error, never by its message. Messages never include paths, engine output or document contents.

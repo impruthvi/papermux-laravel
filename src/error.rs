@@ -9,11 +9,14 @@ use laravel::errors::Status;
 #[derive(Debug, thiserror::Error, Status)]
 #[non_exhaustive]
 pub enum PaperMuxError {
-    /// The source does not exist.
+    /// The source does not exist. An upload is never missing: if its
+    /// temporary file is gone, the upload is
+    /// [`SourceUnreadable`](Self::SourceUnreadable).
     #[error("The document source does not exist.")]
     SourceMissing,
 
-    /// The source could not be read.
+    /// The source could not be read, including an upload whose temporary
+    /// file was removed or cannot be opened.
     #[error("The document source could not be read.")]
     SourceUnreadable {
         /// The kind of I/O failure.
@@ -84,6 +87,18 @@ impl PaperMuxError {
         match error.kind() {
             std::io::ErrorKind::NotFound => Self::SourceMissing,
             kind => Self::SourceUnreadable { kind },
+        }
+    }
+
+    /// Reclassifies a failure to read an upload's temporary file. The upload
+    /// itself always exists, so a missing temporary file, such as one removed
+    /// by a cleaner, means the upload can no longer be read.
+    pub(crate) fn for_upload(self) -> Self {
+        match self {
+            Self::SourceMissing => Self::SourceUnreadable {
+                kind: std::io::ErrorKind::NotFound,
+            },
+            error => error,
         }
     }
 }

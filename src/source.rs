@@ -2,6 +2,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use laravel::http::UploadedFile;
+
 use crate::{InputFormat, InvalidInputReason, PaperMuxError};
 
 /// Where an extraction's document comes from.
@@ -9,6 +11,9 @@ use crate::{InputFormat, InvalidInputReason, PaperMuxError};
 pub(crate) enum Source {
     File(PathBuf),
     Bytes(Vec<u8>),
+    /// A handle to the framework's temporary copy of an upload. Holding it
+    /// keeps that file alive; Laravel deletes it once every handle is gone.
+    Upload(UploadedFile),
 }
 
 /// A document ready for a driver: bytes within the input size limit and a
@@ -29,6 +34,7 @@ impl Source {
         match self {
             Self::File(_) => "file",
             Self::Bytes(_) => "bytes",
+            Self::Upload(_) => "upload",
         }
     }
 
@@ -47,9 +53,13 @@ impl Source {
                 return Err(PaperMuxError::InputTooLarge { limit });
             }
             Self::Bytes(bytes) => bytes,
-            Self::File(path) => laravel::task::spawn_blocking(move || read(&path, limit))
-                .await
-                .map_err(|_| PaperMuxError::ExtractionFailed)??,
+            Self::File(path) => read_blocking(move || read(&path, limit)).await?,
+            // The handle moves into the read, so the temporary file outlives
+            // it even if the caller has dropped every other handle.
+            Self::Upload(file) => {
+                read_blocking(move || read(file.path(), limit).map_err(PaperMuxError::for_upload))
+                    .await?
+            }
         };
         if format.contradicted_by(&bytes) {
             return Err(PaperMuxError::InvalidInput {
@@ -68,6 +78,9 @@ impl Source {
             (Some(hint), _) => Some(hint),
             (None, Self::File(path)) => InputFormat::from_path(path)?,
             (None, Self::Bytes(_)) => None,
+            // Only the client name's extension is consulted, as a hint; the
+            // name is never opened.
+            (None, Self::Upload(file)) => InputFormat::from_path(Path::new(file.client_name()))?,
         };
         format.ok_or(PaperMuxError::InvalidInput {
             reason: InvalidInputReason::FormatHintMissing,
@@ -100,6 +113,15 @@ fn read(path: &Path, limit: u64) -> Result<Vec<u8>, PaperMuxError> {
         return Err(PaperMuxError::InputTooLarge { limit });
     }
     Ok(bytes)
+}
+
+/// Runs a blocking read off the async worker threads.
+async fn read_blocking(
+    read: impl FnOnce() -> Result<Vec<u8>, PaperMuxError> + Send + 'static,
+) -> Result<Vec<u8>, PaperMuxError> {
+    laravel::task::spawn_blocking(read)
+        .await
+        .map_err(|_| PaperMuxError::ExtractionFailed)?
 }
 
 fn exceeds(len: usize, limit: u64) -> bool {
