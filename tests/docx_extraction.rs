@@ -67,13 +67,5 @@ async fn a_missing_local_file_is_a_typed_error(app: Application) {
         .await
         .expect_err("a missing file cannot be extracted");
 
-    assert!(
-        matches!(
-            error,
-            PaperMuxError::SourceUnreadable {
-                kind: std::io::ErrorKind::NotFound
-            }
-        ),
-        "{error:?}"
-    );
+    assert!(matches!(error, PaperMuxError::SourceMissing), "{error:?}");
 }
