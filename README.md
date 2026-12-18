@@ -253,7 +253,7 @@ PaperMux targets one Laravel Rust minor during beta, currently **0.4** with fram
 
 | Evidence | Platform | Rust | Laravel Rust | Coverage |
 | --- | --- | --- | --- | --- |
-| [Hosted CI, `312e216`](https://github.com/impruthvi/papermux-laravel/actions/runs/50322978188) | Linux and macOS | 1.99.0 and stable (1.100.1) | 0.4.0 | Default and no defaults |
+| [Hosted CI, `03ae5c1`](https://github.com/impruthvi/papermux-laravel/actions/runs/50356189488) | Linux and macOS | 1.99.0 and stable (1.100.1) | 0.4.0 | Default and no defaults |
 | Same run | Linux | Stable | 0.4.0 | Explicit `anydoc`, all features, formatting, Clippy, rustdoc; separate compatible-patch job |
 | Local | macOS 27 ARM64 | 1.100.1 | 0.4.0 | All four feature selections and quick start |
 | Local Docker | Debian 12 ARM64 | 1.100.1 | 0.4.0 | Default release command, AnyDoc 0.2.5 |
