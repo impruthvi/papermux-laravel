@@ -6,7 +6,7 @@ use laravel::http::UploadedFile;
 use laravel::storage::Bytes;
 use laravel::stream::{Stream, StreamExt};
 
-use crate::{InputFormat, InvalidInputReason, PaperMuxError};
+use crate::{Input, InputFormat, InvalidInputReason, PaperMuxError};
 
 /// Where an extraction's document comes from.
 #[derive(Clone)]
@@ -22,17 +22,6 @@ pub(crate) enum Source {
         disk: String,
         key: String,
     },
-}
-
-/// A document ready for a driver: bytes within the input size limit and a
-/// format the content does not contradict.
-#[cfg_attr(
-    not(feature = "anydoc"),
-    expect(dead_code, reason = "only built-in drivers read input so far")
-)]
-pub(crate) struct Input {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) format: InputFormat,
 }
 
 impl Source {
@@ -76,7 +65,7 @@ impl Source {
                 reason: InvalidInputReason::FormatMismatch,
             });
         }
-        Ok(Input { bytes, format })
+        Ok(Input::new(bytes, format))
     }
 
     /// Resolves the format hint without touching the source.

@@ -117,6 +117,7 @@ impl InputFormat {
 
     /// Whether the format is plain text, which carries no signature and so
     /// cannot be identified from its content.
+    #[cfg(feature = "anydoc")]
     pub(crate) fn is_plain_text(self) -> bool {
         self.signature().is_none()
     }

@@ -19,3 +19,8 @@ anydoc = ["dep:anydoc"]
 anydoc = { version = "0.2.5", optional = true }
 laravel-rust = { version = "0.4.0", default-features = false }
 thiserror = "2"
+
+[dev-dependencies]
+# Already in the tree through Laravel: a deterministic rendezvous for
+# overlapping-extraction tests and a runtime for the custom driver example.
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }

@@ -76,10 +76,24 @@ pub enum PaperMuxError {
         page_count: u32,
     },
 
-    /// No driver is available to perform the extraction.
-    #[error("No extraction driver is available.")]
+    /// The selected driver is a built-in driver whose Cargo feature is not
+    /// enabled, such as `anydoc` in a build without default features. Nothing
+    /// is read. PaperMux never substitutes another driver.
+    #[error("The extraction driver is not available in this build.")]
     #[status(503)]
     DriverUnavailable,
+
+    /// The extraction named a driver that is not registered. Nothing is read.
+    #[error("The extraction driver is not registered.")]
+    UnknownDriver,
+
+    /// PaperMux's configuration was rejected when the application booted,
+    /// so the application does not start.
+    #[error("PaperMux is misconfigured: {problem}.")]
+    InvalidConfiguration {
+        /// What is wrong with the configuration.
+        problem: ConfigurationProblem,
+    },
 
     /// The engine could not extract the document for another reason, such as
     /// one of its safety limits or a PDF without text that it does not report
@@ -153,5 +167,80 @@ impl fmt::Display for InvalidInputReason {
             Self::FormatHintMissing => "no format hint was supplied or inferred",
             Self::FormatMismatch => "the content does not match the format hint",
         })
+    }
+}
+
+/// Why PaperMux's configuration was rejected at boot.
+///
+/// Names are the application's own driver names, never configuration values
+/// such as credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConfigurationProblem {
+    /// A driver was registered under an empty or malformed name.
+    InvalidDriverName {
+        /// The rejected name.
+        name: String,
+    },
+
+    /// A driver was registered under a built-in driver's name.
+    ReservedDriverName {
+        /// The reserved name.
+        name: String,
+    },
+
+    /// Two drivers were registered under the same name.
+    DuplicateDriver {
+        /// The name registered more than once.
+        name: String,
+    },
+
+    /// The configured default driver is not registered.
+    UnknownDefaultDriver {
+        /// The configured name.
+        name: String,
+    },
+
+    /// The configured default driver is a built-in driver whose Cargo
+    /// feature is not enabled.
+    UnavailableDefaultDriver {
+        /// The configured name.
+        name: String,
+    },
+
+    /// The application's input size limit is zero.
+    InvalidInputSizeLimit,
+}
+
+impl fmt::Display for ConfigurationProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidDriverName { name } => write!(
+                f,
+                "the driver name {name:?} is invalid; use 1 to 64 lowercase ASCII letters, \
+                 digits, `-` and `_`, starting with a letter or digit"
+            ),
+            Self::ReservedDriverName { name } => write!(
+                f,
+                "the driver name `{name}` is reserved for a built-in driver; register the \
+                 driver under another name"
+            ),
+            Self::DuplicateDriver { name } => {
+                write!(f, "the driver `{name}` is registered more than once")
+            }
+            Self::UnknownDefaultDriver { name } => write!(
+                f,
+                "the default driver `{name}` (PAPERMUX_DRIVER) is not registered; register it \
+                 with `papermux_drivers().add(..)` or configure a registered driver"
+            ),
+            Self::UnavailableDefaultDriver { name } => write!(
+                f,
+                "the default driver `{name}` (PAPERMUX_DRIVER) is not compiled in; enable its \
+                 Cargo feature or configure a registered driver"
+            ),
+            Self::InvalidInputSizeLimit => f.write_str(
+                "the input size limit (PAPERMUX_MAX_INPUT_BYTES) must be at least 1 byte",
+            ),
+        }
     }
 }

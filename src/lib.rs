@@ -1,7 +1,17 @@
-//! PaperMux for Laravel Rust: one API for extracting Markdown from documents.
+//! PaperMux for Laravel Rust: one API for extracting Markdown from documents
+//! across engines.
 //!
-//! Register [`PaperMuxServiceProvider`] and inject [`PaperMux`] into a handler,
-//! job or command:
+//! Register [`PaperMuxServiceProvider`] in the application:
+//!
+//! ```no_run
+//! use laravel::Application;
+//!
+//! Application::configure().with_providers(|providers| {
+//!     providers.add(papermux_laravel::PaperMuxServiceProvider);
+//! });
+//! ```
+//!
+//! Then inject [`PaperMux`] into a handler, job or command:
 //!
 //! ```no_run
 //! use laravel::container::Inject;
@@ -10,6 +20,43 @@
 //! async fn report(papermux: Inject<PaperMux>) -> laravel::Result<String> {
 //!     Ok(papermux.file("storage/app/report.docx").markdown().await?)
 //! }
+//! ```
+//!
+//! Jobs and console commands take the same `Inject<PaperMux>` parameter and
+//! get the same service, configured the same way:
+//!
+//! ```no_run
+//! use laravel::console::{Console, command};
+//! use laravel::container::Inject;
+//! use laravel::queue::{Queueable, job};
+//! use papermux_laravel::PaperMux;
+//!
+//! #[derive(Queueable)]
+//! pub struct ImportReport {
+//!     pub path: String,
+//! }
+//!
+//! #[job]
+//! impl ImportReport {
+//!     async fn handle(self, papermux: Inject<PaperMux>) -> laravel::Result<()> {
+//!         let markdown = papermux.file(&self.path).markdown().await?;
+//!         // Store or index the Markdown...
+//!         # let _ = markdown;
+//!         Ok(())
+//!     }
+//! }
+//!
+//! /// Print a document as Markdown.
+//! #[command("report:markdown")]
+//! pub async fn print_report(
+//!     path: String,
+//!     console: &mut Console,
+//!     papermux: Inject<PaperMux>,
+//! ) -> laravel::Result<()> {
+//!     console.line(papermux.file(&path).markdown().await?);
+//!     Ok(())
+//! }
+//! # fn main() {}
 //! ```
 //!
 //! In-memory documents need a format, since bytes have no filename:
@@ -26,9 +73,120 @@
 //! # }
 //! ```
 //!
-//! Every extraction is limited to [`PaperMux::DEFAULT_INPUT_SIZE_LIMIT`]
-//! source bytes, which a request may lower but not raise. The limit does not
+//! Every extraction is limited to the application's input size limit,
+//! [`PaperMux::DEFAULT_INPUT_SIZE_LIMIT`] source bytes unless configured
+//! otherwise, which a request may lower but not raise. The limit does not
 //! bound decompression or parser memory.
+//!
+//! # Configuration
+//!
+//! The provider discovers the [`PaperMuxConfig`] section from the
+//! environment:
+//!
+//! | Variable | Default | Meaning |
+//! |---|---|---|
+//! | `PAPERMUX_DRIVER` | `anydoc` | The default driver, used by extractions that name none |
+//! | `PAPERMUX_MAX_INPUT_BYTES` | 26214400 (25 MiB) | The application's input size limit |
+//!
+//! An application can also set them in Rust, after the environment is read:
+//!
+//! ```no_run
+//! use laravel::Application;
+//! use papermux_laravel::PaperMuxConfig;
+//!
+//! Application::configure().with_config(|config, _| {
+//!     config.section_mut::<PaperMuxConfig>().max_input_bytes = 10 * 1024 * 1024;
+//! });
+//! ```
+//!
+//! The completed configuration is checked when the application boots, after
+//! every service provider and the application have registered their drivers.
+//! The application does not start if a registration is invalid, the limit is
+//! zero, or the default driver is unknown or not compiled in. The boot error
+//! is a [`PaperMuxError::InvalidConfiguration`] naming the
+//! [`ConfigurationProblem`] and how to fix it. PaperMux never substitutes
+//! another driver for the configured one.
+//!
+//! # Drivers
+//!
+//! A driver adapts an engine to PaperMux. The `anydoc` feature, enabled by
+//! default, registers the built-in `anydoc` driver. Applications and packages
+//! register their own [`Driver`]s by name through
+//! [`RegistersDrivers::papermux_drivers`], in a service provider's `register`
+//! method or the application's `with_services` callback:
+//!
+//! ```no_run
+//! use laravel::Application;
+//! use papermux_laravel::{Driver, Input, InputFormat, PaperMuxError, RegistersDrivers};
+//!
+//! /// Lists each line of plain-text CSV.
+//! struct CsvLines;
+//!
+//! impl Driver for CsvLines {
+//!     async fn markdown(&self, input: Input) -> Result<String, PaperMuxError> {
+//!         if input.format() != InputFormat::Csv {
+//!             return Err(PaperMuxError::UnsupportedFormat);
+//!         }
+//!         let text = std::str::from_utf8(input.bytes())
+//!             .map_err(|_| PaperMuxError::InvalidDocument)?;
+//!         Ok(text.lines().map(|line| format!("- {line}\n")).collect())
+//!     }
+//! }
+//!
+//! Application::configure()
+//!     .with_providers(|providers| {
+//!         providers.add(papermux_laravel::PaperMuxServiceProvider);
+//!     })
+//!     .with_services(|app| {
+//!         app.papermux_drivers().add("csv-lines", CsvLines);
+//!     });
+//! ```
+//!
+//! A driver receives an [`Input`]: the document's bytes, already read within
+//! the input size limit, and its resolved [`InputFormat`], already checked
+//! against the content's container signature. It never sees paths, uploads,
+//! storage disks or limits. Each application has its own registry, built
+//! while it starts and never changed afterwards. Set `PAPERMUX_DRIVER=csv-lines`
+//! to make the driver the default: supported extraction calls stay the same,
+//! though formatting and fidelity follow the engine.
+//!
+//! To use a driver for one extraction only, name it on the request. The
+//! service and its default are unchanged, so concurrent and later
+//! extractions keep their own selection:
+//!
+//! ```no_run
+//! # use papermux_laravel::{PaperMux, PaperMuxError};
+//! # async fn example(papermux: &PaperMux) -> Result<(), PaperMuxError> {
+//! let markdown = papermux
+//!     .file("storage/app/manifest.csv")
+//!     .driver("csv-lines")
+//!     .max_input_bytes(1024 * 1024)
+//!     .markdown()
+//!     .await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! An unregistered name fails with [`PaperMuxError::UnknownDriver`], and a
+//! built-in driver whose feature is disabled with
+//! [`PaperMuxError::DriverUnavailable`], before the source is read.
+//!
+//! ## Custom-only installations
+//!
+//! Without default features, PaperMux depends on no engine:
+//!
+//! ```toml
+//! papermux-laravel = { version = "0.1", default-features = false }
+//! ```
+//!
+//! The default driver is still `anydoc`, which is then not compiled in, so
+//! the application must register a driver and configure it as the default,
+//! or it will not boot. The `custom_driver` example shows a complete
+//! custom-only application:
+//!
+//! ```shell
+//! cargo run --example custom_driver --no-default-features
+//! ```
 //!
 //! # Uploads
 //!
@@ -174,6 +332,9 @@
 //! # }
 //! ```
 
+#[cfg(feature = "anydoc")]
+mod anydoc;
+mod config;
 mod driver;
 mod error;
 mod extraction;
@@ -181,7 +342,9 @@ mod format;
 mod provider;
 mod source;
 
-pub use error::{InvalidInputReason, PaperMuxError};
+pub use config::PaperMuxConfig;
+pub use driver::{Driver, Drivers, Input, RegistersDrivers};
+pub use error::{ConfigurationProblem, InvalidInputReason, PaperMuxError};
 pub use extraction::{Extraction, PaperMux};
 pub use format::InputFormat;
 pub use provider::PaperMuxServiceProvider;

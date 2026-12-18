@@ -1,19 +1,36 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use laravel::http::UploadedFile;
 
-use crate::driver;
+use crate::driver::{Registered, Unselectable};
 use crate::source::Source;
-use crate::{InputFormat, PaperMuxError};
+use crate::{ConfigurationProblem, Drivers, InputFormat, PaperMuxConfig, PaperMuxError};
 
 /// The injectable extraction service.
 ///
 /// Resolve it with `Inject<PaperMux>` after registering
 /// [`PaperMuxServiceProvider`](crate::PaperMuxServiceProvider).
-#[derive(Debug, Clone)]
+///
+/// The service is immutable and cheap to clone. Choosing a driver or a lower
+/// limit for one extraction changes only that [`Extraction`], never the
+/// service, so concurrent extractions keep their own choices.
+#[derive(Clone)]
 pub struct PaperMux {
+    drivers: Arc<Drivers>,
+    default_driver: Arc<Registered>,
     input_size_limit: u64,
+}
+
+/// Shows the default driver's name and the limit, never the drivers' state.
+impl fmt::Debug for PaperMux {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PaperMux")
+            .field("default_driver", &self.default_driver.name())
+            .field("input_size_limit", &self.input_size_limit)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PaperMux {
@@ -23,10 +40,33 @@ impl PaperMux {
     /// decompression or parser memory.
     pub const DEFAULT_INPUT_SIZE_LIMIT: u64 = 25 * 1024 * 1024;
 
-    pub(crate) fn new() -> Self {
-        Self {
-            input_size_limit: Self::DEFAULT_INPUT_SIZE_LIMIT,
+    /// Builds the service from the completed configuration and registry,
+    /// rejecting either rather than substituting a driver or a limit.
+    pub(crate) fn configure(
+        config: &PaperMuxConfig,
+        drivers: Arc<Drivers>,
+    ) -> Result<Self, PaperMuxError> {
+        let invalid = |problem| PaperMuxError::InvalidConfiguration { problem };
+        if let Some(problem) = drivers.problem() {
+            return Err(invalid(problem.clone()));
         }
+        if config.max_input_bytes == 0 {
+            return Err(invalid(ConfigurationProblem::InvalidInputSizeLimit));
+        }
+        let default_driver = drivers.select(&config.driver).map_err(|reason| {
+            let name = config.driver.clone();
+            invalid(match reason {
+                Unselectable::Unknown => ConfigurationProblem::UnknownDefaultDriver { name },
+                Unselectable::Unavailable => {
+                    ConfigurationProblem::UnavailableDefaultDriver { name }
+                }
+            })
+        })?;
+        Ok(Self {
+            drivers,
+            default_driver,
+            input_size_limit: config.max_input_bytes,
+        })
     }
 
     /// Starts an extraction from a local file. Nothing is read until an
@@ -97,6 +137,8 @@ impl PaperMux {
             source,
             format,
             input_size_limit: self.input_size_limit,
+            driver: Ok(Arc::clone(&self.default_driver)),
+            drivers: Arc::clone(&self.drivers),
         }
     }
 }
@@ -117,6 +159,10 @@ pub struct Extraction {
     source: Source,
     format: Option<InputFormat>,
     input_size_limit: u64,
+    /// The selected driver, or why the selected name has none. A failed
+    /// selection is reported when an output is requested, before any I/O.
+    driver: Result<Arc<Registered>, Unselectable>,
+    drivers: Arc<Drivers>,
 }
 
 /// Shows the request's shape, never the source's location or contents.
@@ -124,6 +170,7 @@ impl fmt::Debug for Extraction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Extraction")
             .field("source", &self.source.kind())
+            .field("driver", &self.driver.as_ref().map(|driver| driver.name()))
             .field("format", &self.format)
             .field("input_size_limit", &self.input_size_limit)
             .finish()
@@ -149,13 +196,28 @@ impl Extraction {
         self
     }
 
-    /// Extracts the document as Markdown.
+    /// Selects a registered driver by name for this extraction only,
+    /// instead of the application's default driver. The service and its
+    /// default are unchanged, so later extractions use the default again.
+    ///
+    /// An unregistered name fails with
+    /// [`UnknownDriver`](PaperMuxError::UnknownDriver), and a built-in driver
+    /// whose Cargo feature is not enabled with
+    /// [`DriverUnavailable`](PaperMuxError::DriverUnavailable). Either is
+    /// reported when an output is requested, before the source is read.
+    /// PaperMux never falls back to another driver.
+    pub fn driver(mut self, name: &str) -> Self {
+        self.driver = self.drivers.select(name);
+        self
+    }
+
+    /// Extracts the document as Markdown with the selected driver.
     pub async fn markdown(self) -> Result<String, PaperMuxError> {
-        driver::ensure_available()?;
+        let driver = self.driver?;
         let input = self
             .source
             .resolve(self.format, self.input_size_limit)
             .await?;
-        driver::markdown(input).await
+        driver.markdown(input).await
     }
 }

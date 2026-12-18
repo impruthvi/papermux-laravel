@@ -2471,6 +2471,7 @@ dependencies = [
  "anydoc",
  "laravel-rust",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

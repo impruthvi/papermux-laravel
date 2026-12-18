@@ -30,6 +30,125 @@ pub async fn report(papermux: Inject<PaperMux>) -> laravel::Result<String> {
 }
 ```
 
+Jobs and console commands take the same `Inject<PaperMux>` parameter and get the same service:
+
+```rust
+#[job]
+impl ImportReport {
+    async fn handle(self, papermux: Inject<PaperMux>) -> laravel::Result<()> {
+        let markdown = papermux.file(&self.path).markdown().await?;
+        // ...
+        Ok(())
+    }
+}
+
+/// Print a document as Markdown.
+#[command("report:markdown")]
+pub async fn print_report(path: String, console: &mut Console, papermux: Inject<PaperMux>) -> laravel::Result<()> {
+    console.line(papermux.file(&path).markdown().await?);
+    Ok(())
+}
+```
+
+### Configuration
+
+The provider discovers the `PaperMuxConfig` section from the environment:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PAPERMUX_DRIVER` | `anydoc` | The default driver, used by every extraction that names none |
+| `PAPERMUX_MAX_INPUT_BYTES` | `26214400` (25 MiB) | The application's [input size limit](#input-size-limit) |
+
+Or set them in Rust, which overrides the environment:
+
+```rust
+use papermux_laravel::PaperMuxConfig;
+
+Application::configure().with_config(|config, _| {
+    config.section_mut::<PaperMuxConfig>().driver = "scanner".into();
+})
+```
+
+**Checked at boot.** The completed configuration is validated when the application boots, after every service provider and `with_services` callback has registered its drivers. The application does not start if a driver name is invalid, duplicated or reserved, the limit is zero, or the default driver is not registered (`UnknownDefaultDriver`) or not compiled in (`UnavailableDefaultDriver`). The boot error is a `PaperMuxError::InvalidConfiguration { problem }` that says what to change, for example:
+
+```text
+booting `papermux_laravel::provider::PaperMuxServiceProvider` failed: … PaperMux is misconfigured:
+the default driver `csv-tables` (PAPERMUX_DRIVER) is not registered; register it with
+`papermux_drivers().add(..)` or configure a registered driver.
+```
+
+A value that does not parse, such as `PAPERMUX_MAX_INPUT_BYTES=25MB`, is rejected by Laravel when the application starts. PaperMux never substitutes another driver or limit for a configured one.
+
+### Custom drivers
+
+A driver adapts an engine to PaperMux. Implement `Driver`, whose one required operation is Markdown:
+
+```rust
+use papermux_laravel::{Driver, Input, InputFormat, PaperMuxError};
+
+pub struct CsvLines;
+
+impl Driver for CsvLines {
+    async fn markdown(&self, input: Input) -> Result<String, PaperMuxError> {
+        if input.format() != InputFormat::Csv {
+            return Err(PaperMuxError::UnsupportedFormat);
+        }
+        let text = std::str::from_utf8(input.bytes()).map_err(|_| PaperMuxError::InvalidDocument)?;
+        Ok(text.lines().map(|line| format!("- {line}\n")).collect())
+    }
+}
+```
+
+A driver receives an `Input`: the document's bytes, already read within the input size limit, and its resolved `InputFormat`, already checked against the content's container signature. It never handles paths, uploads, storage disks or limits, so the same driver works for every source. One driver instance serves every extraction, concurrently, so it must be `Send + Sync`. Run parsing that takes more than a few microseconds on a blocking thread with `laravel::task::spawn_blocking`, taking the bytes with `input.into_bytes()` rather than copying them. Return PaperMux's typed errors (`UnsupportedFormat`, `InvalidDocument`, `ExtractionFailed` and so on) and keep engine messages, which can quote the document, out of them. A panic in a driver is not caught: it unwinds into the caller like any other panic. To unit-test a driver without an application, build its input with `Input::new(bytes, format)`.
+
+Register drivers by name in the application's `with_services` callback, or from a package's service provider `register` method, with the `RegistersDrivers` extension:
+
+```rust
+use papermux_laravel::RegistersDrivers;
+
+Application::configure()
+    .with_providers(|providers| {
+        providers.add(papermux_laravel::PaperMuxServiceProvider);
+    })
+    .with_services(|app| {
+        app.papermux_drivers()
+            .add("csv-lines", CsvLines)
+            .add("scanner", Scanner::new());
+    })
+```
+
+Names are 1 to 64 lowercase ASCII letters, digits, `-` and `_`, starting with a letter or digit. Built-in names such as `anydoc` are reserved even when their feature is off. Registering an invalid, duplicate or reserved name never replaces a driver: it is reported at boot. Each application has its own registry, so separately created applications, such as parallel tests, never share drivers or configuration.
+
+Set `PAPERMUX_DRIVER=csv-lines` to make a driver the default. Supported extraction calls do not change, though formatting and fidelity follow the engine.
+
+### Choosing a driver for one extraction
+
+```rust
+let markdown = papermux
+    .file("storage/app/manifest.csv")
+    .driver("csv-lines")
+    .max_input_bytes(1024 * 1024)
+    .markdown()
+    .await?;
+```
+
+The selection belongs to that request alone: the shared service and its default driver are unchanged, so overlapping and later extractions keep their own selection. `driver` chains with `format` and `max_input_bytes` in any order. An unregistered name fails with `PaperMuxError::UnknownDriver`, and a built-in driver whose feature is disabled with `DriverUnavailable`. Either is reported before the source is opened, read or parsed. PaperMux never falls back to another driver.
+
+### Custom-only installations
+
+Without default features, PaperMux depends on no engine, and AnyDoc is not compiled:
+
+```toml
+[dependencies]
+papermux-laravel = { version = "0.1", default-features = false }
+```
+
+The default driver setting is still `anydoc`, which such a build lacks, so register a driver and make it the default, or the application will not boot. The [`custom_driver` example](examples/custom_driver.rs) is a complete custom-only application: two CSV drivers, a configured default, a per-extraction override and a switched default under an unchanged call.
+
+```shell
+cargo run --example custom_driver --no-default-features
+```
+
 ### Supported formats
 
 The default AnyDoc driver extracts Markdown from these formats, each tested with a real document:
@@ -169,7 +288,7 @@ papermux
 
 ### Input size limit
 
-Every extraction accepts at most 25 MiB of source bytes (`PaperMux::DEFAULT_INPUT_SIZE_LIMIT`). An input exactly at the limit is accepted; one byte more fails with `PaperMuxError::InputTooLarge`. A request can lower the limit for itself, but never raise it:
+Every extraction accepts at most 25 MiB of source bytes (`PaperMux::DEFAULT_INPUT_SIZE_LIMIT`) unless the application configures another limit with `PAPERMUX_MAX_INPUT_BYTES`. An input exactly at the limit is accepted; one byte more fails with `PaperMuxError::InputTooLarge`. A request can lower the limit for itself, but never raise it:
 
 ```rust
 papermux.file(path).max_input_bytes(2 * 1024 * 1024).markdown().await?;
@@ -191,8 +310,10 @@ The limit counts source bytes only. It does not bound decompression or parser me
 | `InvalidDocument` | 422 | A damaged, incomplete or encrypted document in a supported format |
 | `NeedsOcr` | 422 | PDF pages are scanned or image-only |
 | `ExtractionFailed` | 422 | Any other engine failure, such as a safety limit |
-| `DriverUnavailable` | 503 | No driver is compiled in |
+| `DriverUnavailable` | 503 | The selected built-in driver is not compiled in |
+| `UnknownDriver` | 500 | The extraction named a driver that is not registered |
+| `InvalidConfiguration` | 500 | Raised at boot, not by an extraction: a `ConfigurationProblem` such as an unknown default driver |
 | `DiskUnavailable` | 500 | The named storage disk is not configured, or its configuration is invalid |
 | `SourceMissing`, `SourceUnreadable` | 500 | The source does not exist or cannot be read, such as an upload whose temporary file was removed or a storage stream that failed partway (`SourceUnreadable`) |
 
-Engine failures are classified by AnyDoc's typed error, never by its message. Messages never include paths, engine output or document contents.
+AnyDoc's failures are classified by its typed error, never by its message. Messages never include paths, engine output or document contents.
