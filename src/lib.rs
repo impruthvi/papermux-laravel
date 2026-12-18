@@ -416,6 +416,61 @@
 //! # }
 //! ```
 //!
+//! # Panics
+//!
+//! An unwinding panic while a driver extracts a document, built-in or
+//! registered, ends that extraction with [`PaperMuxError::ParserPanicked`]
+//! instead of unwinding into the handler, job or command. The application keeps serving, and later
+//! extractions, including with the same driver, run as usual. Handle it like
+//! any other failure:
+//!
+//! ```no_run
+//! use laravel::container::Inject;
+//! use papermux_laravel::{PaperMux, PaperMuxError};
+//!
+//! async fn import(papermux: Inject<PaperMux>) -> laravel::Result<String> {
+//!     match papermux.file("storage/app/import.docx").markdown().await {
+//!         Ok(markdown) => Ok(markdown),
+//!         Err(PaperMuxError::ParserPanicked) => {
+//!             Ok("This document could not be processed. Try another file.".to_owned())
+//!         }
+//!         Err(error) => Err(error.into()),
+//!     }
+//! }
+//! ```
+//!
+//! Returned with `?`, it responds with a `500` that Laravel reports as a
+//! failure, showing "Server Error" outside debug mode.
+//!
+//! The boundary is narrow: it covers each poll of the driver's
+//! [`markdown`](Driver::markdown) future. A panic in the application's own
+//! code, in the strict fake, in a driver's [`supports`](Driver::supports) or
+//! [`validate`](Driver::validate), or while a driver's state is dropped
+//! unwinds as usual. A panic on a blocking thread reaches the boundary only
+//! if the driver resumes it, as the built-in driver does; see
+//! [`Driver`](Driver#panics).
+//!
+//! What PaperMux guarantees, and what it cannot:
+//!
+//! - PaperMux discards the panic's payload unread. `ParserPanicked` carries
+//!   no fields and no source, so neither the error nor anything PaperMux
+//!   reports, renders or formats with `Debug` shows a message, credential or
+//!   document content the payload contained.
+//! - PaperMux never installs, replaces or suspends the application's panic
+//!   hook. Rust runs that hook when the panic happens, before PaperMux
+//!   recovers, and the default hook prints the payload to standard error.
+//!   Whatever the hook, or an engine's own logging, writes is outside
+//!   PaperMux's control.
+//! - Catching a panic is not a sandbox. A process abort, including a panic
+//!   in a build with `panic = "abort"`, a stack overflow, a native crash in
+//!   engine code, or memory exhaustion, ends the whole process. So does a
+//!   panic while a panic is unwinding.
+//!
+//! Extraction runs in process, so it suits trusted or controlled documents.
+//! Containing aborts and native crashes, or controlling everything an engine
+//! writes, needs extraction in a separate process, which PaperMux does not
+//! provide.
+//!
 //! # Testing
 //!
 //! Swap the service for a strict fake with [`PaperMux::fake`] and Laravel's

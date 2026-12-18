@@ -66,7 +66,14 @@ impl Driver for AnyDoc {
             anydoc::to_markdown_bytes(&bytes, format).map_err(classify)
         })
         .await
-        .map_err(|_| PaperMuxError::ExtractionFailed)?
+        .unwrap_or_else(|error| match error.try_into_panic() {
+            // A parser panic on the blocking thread is resumed here, inside
+            // PaperMux's panic boundary, which turns it into
+            // `ParserPanicked` without reading the payload. Resuming does
+            // not run the panic hook again.
+            Ok(payload) => std::panic::resume_unwind(payload),
+            Err(_) => Err(PaperMuxError::ExtractionFailed),
+        })
     }
 }
 

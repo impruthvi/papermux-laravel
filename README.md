@@ -102,7 +102,7 @@ impl Driver for CsvLines {
 }
 ```
 
-PaperMux asks `supports` before reading the source, so a driver only ever receives formats it declared; answer quickly, consistently and without I/O. A driver receives an `Input`: the document's bytes, already read within the input size limit, and its resolved `InputFormat`, already checked against the content's container signature. It never handles paths, uploads, storage disks or limits, so the same driver works for every source. One driver instance serves every extraction, concurrently, so it must be `Send + Sync`. Run parsing that takes more than a few microseconds on a blocking thread with `laravel::task::spawn_blocking`, taking the bytes with `input.into_bytes()` rather than copying them. Return PaperMux's typed errors (`InvalidDocument`, `ExtractionFailed` and so on) and keep engine messages, which can quote the document, out of them. A panic in a driver is not caught: it unwinds into the caller like any other panic. To unit-test a driver without an application, build its input with `Input::new(bytes, format)`.
+PaperMux asks `supports` before reading the source, so a driver only ever receives formats it declared; answer quickly, consistently and without I/O. A driver receives an `Input`: the document's bytes, already read within the input size limit, and its resolved `InputFormat`, already checked against the content's container signature. It never handles paths, uploads, storage disks or limits, so the same driver works for every source. One driver instance serves every extraction, concurrently, so it must be `Send + Sync`. Run parsing that takes more than a few microseconds on a blocking thread with `laravel::task::spawn_blocking`, taking the bytes with `input.into_bytes()` rather than copying them. Return PaperMux's typed errors (`InvalidDocument`, `ExtractionFailed` and so on) and keep engine messages, which can quote the document, out of them. An unwinding panic while the driver extracts fails the extraction with `ParserPanicked` (see [Panics](#panics)); resume a blocking thread's panic with `std::panic::resume_unwind(error.into_panic())` when `try_into_panic` succeeds, so it reaches the same boundary. To unit-test a driver without an application, build its input with `Input::new(bytes, format)`.
 
 Register drivers by name in the application's `with_services` callback, or from a package's service provider `register` method, with the `RegistersDrivers` extension:
 
@@ -404,5 +404,20 @@ The limit counts source bytes only. It does not bound decompression or parser me
 | `InvalidConfiguration` | 500 | Raised at boot, not by an extraction: a `ConfigurationProblem` such as an unknown default driver |
 | `DiskUnavailable` | 500 | The named storage disk is not configured, or its configuration is invalid |
 | `SourceMissing`, `SourceUnreadable` | 500 | The source does not exist or cannot be read, such as an upload whose temporary file was removed or a storage stream that failed partway (`SourceUnreadable`) |
+| `ParserPanicked` | 500 | The driver panicked while extracting; the panic's payload is discarded unread |
 
 AnyDoc's failures are classified by its typed error, never by its message. Messages never include paths, engine output or document contents.
+
+### Panics
+
+An unwinding panic while a driver extracts, built-in or registered, fails that extraction with `PaperMuxError::ParserPanicked` instead of unwinding into the handler, job or command. Later extractions, with the same driver too, run as usual. Match it like any other failure:
+
+```rust
+match papermux.file("storage/app/import.docx").markdown().await {
+    Ok(markdown) => Ok(markdown),
+    Err(PaperMuxError::ParserPanicked) => Ok("This document could not be processed.".to_owned()),
+    Err(error) => Err(error.into()),
+}
+```
+
+The payload, which can quote credentials or document contents, never appears in the error, its `Debug` output, Laravel's response or report. PaperMux never touches the application's panic hook, which runs before PaperMux recovers: the default hook prints the payload to standard error. Engine logging is likewise outside PaperMux's control. Catching a panic is not a sandbox: aborts, stack overflows, native crashes and memory exhaustion end the process. Extraction runs in process for trusted or controlled documents; containing those needs a separate process, which PaperMux does not provide.

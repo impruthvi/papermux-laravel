@@ -5,8 +5,10 @@
 //! storage disks and size limits are PaperMux's concern, never a driver's.
 
 use std::fmt;
+use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use laravel::container::Registrar;
 
@@ -118,9 +120,34 @@ const MAX_NAME_LEN: usize = 64;
 /// engine messages, which can quote the document, out of them. PaperMux
 /// never retries a failed extraction or hands it to another driver.
 ///
-/// PaperMux does not catch a panic in a driver's future: it unwinds into the
-/// handler, job or command awaiting the extraction, like any other panic in
-/// application code.
+/// # Panics
+///
+/// An unwinding panic while PaperMux polls the driver's future, including
+/// in `markdown` before it returns the future, ends the extraction with
+/// [`ParserPanicked`](PaperMuxError::ParserPanicked). The payload is
+/// discarded unread. A panic on a blocking thread comes back through its
+/// join handle instead, so resume it to reach the same boundary:
+///
+/// ```no_run
+/// # use papermux_laravel::{Input, PaperMuxError};
+/// # fn parse(bytes: &[u8]) -> Result<String, PaperMuxError> { unimplemented!() }
+/// # async fn markdown(input: Input) -> Result<String, PaperMuxError> {
+/// let bytes = input.into_bytes();
+/// match laravel::task::spawn_blocking(move || parse(&bytes)).await {
+///     Ok(result) => result,
+///     Err(error) => match error.try_into_panic() {
+///         Ok(payload) => std::panic::resume_unwind(payload),
+///         // Cancelled, such as by runtime shutdown, before it ran.
+///         Err(_) => Err(PaperMuxError::ExtractionFailed),
+///     },
+/// }
+/// # }
+/// ```
+///
+/// A panic leaves the driver registered and later extractions proceed as
+/// usual, so keep any state the driver shares between extractions valid
+/// even if a parse stops partway. See [Panics](crate#panics) for what the
+/// boundary does not contain.
 pub trait Driver: Send + Sync + 'static {
     /// The options a caller can give one extraction with this driver: a
     /// typed struct of engine-specific settings, or `()` for a driver that
@@ -260,6 +287,9 @@ impl<D: Driver> AnyDriver for D {
     }
 
     fn markdown(&self, input: Input, options: Option<ExtractionOptions>) -> MarkdownFuture<'_> {
+        // Everything, including `Driver::markdown` itself, runs inside the
+        // async block, so a panic before the driver returns its future still
+        // happens while `Registered::markdown`'s panic boundary polls.
         Box::pin(async move {
             match options {
                 None => Driver::markdown(self, input, &D::Options::default()).await,
@@ -309,12 +339,48 @@ impl Registered {
             .map_err(|problem| PaperMuxError::InvalidOptions { problem })
     }
 
+    /// Runs the driver within the panic boundary. Every driver, built-in or
+    /// registered, is called through here and nowhere else.
     pub(crate) async fn markdown(
         &self,
         input: Input,
         options: Option<ExtractionOptions>,
     ) -> Result<String, PaperMuxError> {
-        self.driver.markdown(input, options).await
+        // `AnyDriver::markdown` only boxes an `async` block, so the driver's
+        // own `markdown`, including any work it does before returning a
+        // future, first runs when the boundary polls.
+        PanicBoundary(self.driver.markdown(input, options)).await
+    }
+}
+
+/// The panic boundary around one driver call: an unwinding panic while the
+/// driver's future is polled ends the extraction with
+/// [`PaperMuxError::ParserPanicked`].
+///
+/// Only polls of the driver's future are inside the boundary. Panics in
+/// source reading, option checks, the fake or the caller's own code unwind
+/// as usual.
+struct PanicBoundary<'a>(MarkdownFuture<'a>);
+
+impl Future for PanicBoundary<'_> {
+    type Output = Result<String, PaperMuxError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let future = self.0.as_mut();
+        // Unwind safety is asserted for the driver's future and the waker
+        // context alone. After a panic the future is never polled again: it
+        // is dropped with this extraction, along with the input and options
+        // it owns. PaperMux holds no lock or shared state across the poll,
+        // and the registry and service are immutable, so nothing of
+        // PaperMux's is left half-updated for later extractions. A driver's
+        // own shared state is the driver's responsibility, as it would be
+        // after any panic.
+        match panic::catch_unwind(AssertUnwindSafe(|| future.poll(cx))) {
+            Ok(poll) => poll,
+            // The payload may quote credentials or document contents, so it
+            // is dropped without being inspected.
+            Err(_payload) => Poll::Ready(Err(PaperMuxError::ParserPanicked)),
+        }
     }
 }
 

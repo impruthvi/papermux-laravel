@@ -132,7 +132,12 @@ async fn parse(input: Input) -> Result<Vec<Vec<String>>, PaperMuxError> {
         parse_csv(text).ok_or(PaperMuxError::InvalidDocument)
     })
     .await
-    .map_err(|_| PaperMuxError::ExtractionFailed)?
+    .unwrap_or_else(|error| match error.try_into_panic() {
+        // Resumed inside PaperMux's panic boundary, which reports it as
+        // `ParserPanicked` without the payload.
+        Ok(payload) => std::panic::resume_unwind(payload),
+        Err(_) => Err(PaperMuxError::ExtractionFailed),
+    })
 }
 
 /// RFC 4180 records: quoted fields may hold commas, line breaks and doubled

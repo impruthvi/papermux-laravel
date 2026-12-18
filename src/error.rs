@@ -114,6 +114,17 @@ pub enum PaperMuxError {
     #[error("The document could not be extracted.")]
     #[status(422)]
     ExtractionFailed,
+
+    /// The driver panicked while extracting the document, and the panic
+    /// unwound. The panic's payload is discarded unread, so neither this
+    /// error nor anything PaperMux reports about it shows the payload. It
+    /// responds with a `500` and is reported as a server failure.
+    ///
+    /// The application keeps running and later extractions are unaffected.
+    /// See [Panics](crate#panics) for what this does and does not contain.
+    #[error("The extraction driver failed unexpectedly.")]
+    #[status(500)]
+    ParserPanicked,
 }
 
 impl PaperMuxError {
