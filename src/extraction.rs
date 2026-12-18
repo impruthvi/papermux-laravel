@@ -7,6 +7,7 @@ use laravel::http::UploadedFile;
 use crate::driver::{Registered, Unselectable};
 use crate::fake::{Fake, Request};
 use crate::options::ExtractionOptions;
+use crate::pool::Pools;
 use crate::source::Source;
 use crate::{
     Capability, ConfigurationProblem, Drivers, InputFormat, PaperMuxConfig, PaperMuxError,
@@ -33,6 +34,8 @@ pub(crate) enum Service {
         drivers: Arc<Drivers>,
         default_driver: Arc<Registered>,
         input_size_limit: u64,
+        /// Every driver's extraction capacity, shared by all clones.
+        pools: Arc<Pools>,
     },
     /// A strict fake from [`PaperMux::fake`], which never reads a source.
     Fake(Arc<Fake>),
@@ -63,6 +66,18 @@ impl PaperMux {
     /// decompression or parser memory.
     pub const DEFAULT_INPUT_SIZE_LIMIT: u64 = 25 * 1024 * 1024;
 
+    /// The default number of extraction slots for the built-in `anydoc`
+    /// driver, per process.
+    pub const DEFAULT_ANYDOC_SLOTS: u32 = 2;
+
+    /// The default number of extraction slots for each registered custom
+    /// driver, per process.
+    pub const DEFAULT_DRIVER_SLOTS: u32 = 1;
+
+    /// The default number of requests that may wait for each driver's
+    /// extraction slots.
+    pub const DEFAULT_MAX_WAITING: u32 = 16;
+
     /// Builds the service from the completed configuration and registry,
     /// rejecting either rather than substituting a driver or a limit.
     pub(crate) fn configure(
@@ -76,6 +91,23 @@ impl PaperMux {
         if config.max_input_bytes == 0 {
             return Err(invalid(ConfigurationProblem::InvalidInputSizeLimit));
         }
+        if config.anydoc_slots == 0 {
+            return Err(invalid(ConfigurationProblem::InvalidSlots {
+                driver: PaperMuxConfig::ANYDOC.to_owned(),
+            }));
+        }
+        for (name, &slots) in &config.driver_slots {
+            if name == PaperMuxConfig::ANYDOC || !drivers.names().any(|driver| driver == name) {
+                return Err(invalid(ConfigurationProblem::UnknownSlotsDriver {
+                    name: name.clone(),
+                }));
+            }
+            if slots == 0 {
+                return Err(invalid(ConfigurationProblem::InvalidSlots {
+                    driver: name.clone(),
+                }));
+            }
+        }
         let default_driver = drivers.select(&config.driver).map_err(|reason| {
             let name = config.driver.clone();
             invalid(match reason {
@@ -85,11 +117,16 @@ impl PaperMux {
                 }
             })
         })?;
+        let pools = Pools::new(
+            drivers.names().map(|name| (name, config.slots(name))),
+            config.max_waiting,
+        );
         Ok(Self {
             service: Service::Real {
                 drivers,
                 default_driver,
                 input_size_limit: config.max_input_bytes,
+                pools: Arc::new(pools),
             },
         })
     }
@@ -225,11 +262,13 @@ impl PaperMux {
                 drivers,
                 default_driver,
                 input_size_limit,
+                pools,
             } => (
                 *input_size_limit,
                 Target::Real {
                     driver: Ok(Arc::clone(default_driver)),
                     drivers: Arc::clone(drivers),
+                    pools: Arc::clone(pools),
                 },
             ),
             Service::Fake(fake) => (
@@ -280,6 +319,7 @@ enum Target {
         /// selection is reported when an output is requested, before any I/O.
         driver: Result<Arc<Registered>, Unselectable>,
         drivers: Arc<Drivers>,
+        pools: Arc<Pools>,
     },
     Fake {
         /// The driver named for this extraction, or `None` for the default.
@@ -339,7 +379,9 @@ impl Extraction {
     /// PaperMux never falls back to another driver.
     pub fn driver(mut self, name: &str) -> Self {
         match &mut self.target {
-            Target::Real { driver, drivers } => *driver = drivers.select(name),
+            Target::Real {
+                driver, drivers, ..
+            } => *driver = drivers.select(name),
             Target::Fake { driver, .. } => *driver = Some(name.to_owned()),
         }
         self
@@ -400,11 +442,16 @@ impl Extraction {
     /// 4. the options are the driver's and it accepts them
     ///    ([`InvalidOptions`](PaperMuxError::InvalidOptions)).
     ///
-    /// Only then is the source read, within the input size limit, and checked
-    /// against the format, before the selected driver alone is called once.
-    /// PaperMux never retries, switches drivers or returns another output.
+    /// Then the request takes one of the driver's extraction slots, waiting
+    /// behind earlier requests if they are all busy, or fails at once with
+    /// [`Overloaded`](PaperMuxError::Overloaded) if too many already wait.
+    /// Only with a slot is the source read, within the input size limit, and
+    /// checked against the format, before the selected driver alone is
+    /// called once. The slot is held until the parser ends, even if this
+    /// future is dropped first; see [Capacity](crate#capacity). PaperMux
+    /// never retries, switches drivers or returns another output.
     pub async fn markdown(self) -> Result<String, PaperMuxError> {
-        let driver = match self.target {
+        let (driver, pools) = match self.target {
             // Answered before the source is resolved, so nothing is read.
             Target::Fake { driver, fake } => {
                 return fake.markdown(Request {
@@ -415,14 +462,54 @@ impl Extraction {
                     options: self.options,
                 });
             }
-            Target::Real { driver, .. } => driver?,
+            Target::Real { driver, pools, .. } => (driver?, pools),
         };
         let format = self.source.format(self.format)?;
         if !driver.supports(format, Capability::Markdown) {
             return Err(PaperMuxError::UnsupportedFormat);
         }
         driver.check_options(self.options.as_ref(), format)?;
-        let input = self.source.read(format, self.input_size_limit).await?;
-        driver.markdown(input, self.options).await
+
+        // Admission happens in the same poll as the checks above and the
+        // first poll of the wait below, so arrival order is waiting order.
+        let ticket = pools.get(driver.name()).admit()?;
+        // While waiting, the request is only this future: dropping it leaves
+        // the line and nothing of the request has been read.
+        let slot = ticket.slot().await;
+
+        // From here the work owns the slot. It runs as its own task, so a
+        // caller that stops waiting detaches it without cancelling it: the
+        // slot stays occupied until the read and the parser end or unwind,
+        // and the abandoned result is dropped.
+        let (source, limit, options) = (self.source, self.input_size_limit, self.options);
+        let work = spawn(async move {
+            let _slot = slot;
+            let input = source.read(format, limit).await?;
+            driver.markdown(input, options).await
+        });
+        match work.await {
+            Ok(result) => result,
+            Err(error) => match error.try_into_panic() {
+                // A panic outside the driver's panic boundary, such as while
+                // reading the source, reaches the caller as it did before.
+                Ok(payload) => std::panic::resume_unwind(payload),
+                // The runtime is shutting down.
+                Err(_) => Err(PaperMuxError::ExtractionFailed),
+            },
+        }
+    }
+}
+
+/// Spawns an extraction's work as its own task, in the caller's application
+/// context when there is one, so storage disks and blocking reads resolve as
+/// they would for the caller.
+fn spawn<F>(work: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match laravel::context::Context::current() {
+        Some(_) => laravel::task::spawn(work),
+        None => tokio::spawn(work),
     }
 }

@@ -115,6 +115,17 @@ pub enum PaperMuxError {
     #[status(422)]
     ExtractionFailed,
 
+    /// The selected driver's extraction slots were all busy and its line of
+    /// waiting requests was full, so the request was rejected at once.
+    /// Nothing was read and no parser ran. It responds with a `503`.
+    ///
+    /// PaperMux never retries it. The application can ask the caller to try
+    /// again later, or queue the work elsewhere. It is not a timeout: the
+    /// request never waited. See [Capacity](crate#capacity).
+    #[error("PaperMux is busy: too many extractions are running or waiting.")]
+    #[status(503)]
+    Overloaded,
+
     /// The driver panicked while extracting the document, and the panic
     /// unwound. The panic's payload is discarded unread, so neither this
     /// error nor anything PaperMux reports about it shows the payload. It
@@ -262,6 +273,21 @@ pub enum ConfigurationProblem {
 
     /// The application's input size limit is zero.
     InvalidInputSizeLimit,
+
+    /// A driver is configured with zero extraction slots, so it could never
+    /// extract anything.
+    InvalidSlots {
+        /// The driver's name.
+        driver: String,
+    },
+
+    /// Extraction slots are configured for a name that is not a registered
+    /// custom driver, such as a misspelling or `anydoc`, which has its own
+    /// setting.
+    UnknownSlotsDriver {
+        /// The configured name.
+        name: String,
+    },
 }
 
 impl fmt::Display for ConfigurationProblem {
@@ -292,6 +318,22 @@ impl fmt::Display for ConfigurationProblem {
             ),
             Self::InvalidInputSizeLimit => f.write_str(
                 "the input size limit (PAPERMUX_MAX_INPUT_BYTES) must be at least 1 byte",
+            ),
+            Self::InvalidSlots { driver } if driver == "anydoc" => f.write_str(
+                "the `anydoc` driver's extraction slots (PAPERMUX_ANYDOC_SLOTS) must be at least 1",
+            ),
+            Self::InvalidSlots { driver } => write!(
+                f,
+                "the `{driver}` driver's extraction slots (`driver_slots`) must be at least 1"
+            ),
+            Self::UnknownSlotsDriver { name } if name == "anydoc" => f.write_str(
+                "extraction slots are configured for `anydoc` in `driver_slots`; set \
+                 PAPERMUX_ANYDOC_SLOTS (`anydoc_slots`) instead",
+            ),
+            Self::UnknownSlotsDriver { name } => write!(
+                f,
+                "extraction slots are configured for `{name}` in `driver_slots`, which is not a \
+                 registered custom driver"
             ),
         }
     }

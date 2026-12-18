@@ -9,8 +9,8 @@ use laravel::container::Inject;
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
 use papermux_laravel::{
-    Capability, Driver, Input, InputFormat, OptionsProblem, PaperMux, PaperMuxError,
-    PaperMuxServiceProvider, RegistersDrivers,
+    Capability, Driver, Input, InputFormat, OptionsProblem, PaperMux, PaperMuxConfig,
+    PaperMuxError, PaperMuxServiceProvider, RegistersDrivers,
 };
 use tokio::sync::watch;
 
@@ -654,6 +654,14 @@ async fn overlapping_extractions_keep_their_own_options() {
         Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
             .with_env("PAPERMUX_DRIVER", "tagging")
+            // A custom driver has one extraction slot unless configured, and
+            // the rendezvous needs all three inside it at once.
+            .with_config(|config, _| {
+                config
+                    .section_mut::<PaperMuxConfig>()
+                    .driver_slots
+                    .insert("tagging".to_owned(), 3);
+            })
             .with_providers(|providers| {
                 providers.add(PaperMuxServiceProvider);
             })

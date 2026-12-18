@@ -87,6 +87,8 @@
 //! |---|---|---|
 //! | `PAPERMUX_DRIVER` | `anydoc` | The default driver, used by extractions that name none |
 //! | `PAPERMUX_MAX_INPUT_BYTES` | 26214400 (25 MiB) | The application's input size limit |
+//! | `PAPERMUX_ANYDOC_SLOTS` | 2 | AnyDoc extractions running at once; see [Capacity](#capacity) |
+//! | `PAPERMUX_MAX_WAITING` | 16 | Requests waiting per driver before [`PaperMuxError::Overloaded`] |
 //!
 //! An application can also set them in Rust, after the environment is read:
 //!
@@ -102,8 +104,9 @@
 //! The completed configuration is checked when the application boots, after
 //! every service provider and the application have registered their drivers.
 //! The application does not start if a registration is invalid, the limit is
-//! zero, or the default driver is unknown or not compiled in. The boot error
-//! is a [`PaperMuxError::InvalidConfiguration`] naming the
+//! zero, a driver has zero extraction slots or slots are configured for an
+//! unregistered name, or the default driver is unknown or not compiled in.
+//! The boot error is a [`PaperMuxError::InvalidConfiguration`] naming the
 //! [`ConfigurationProblem`] and how to fix it. PaperMux never substitutes
 //! another driver for the configured one.
 //!
@@ -416,6 +419,76 @@
 //! # }
 //! ```
 //!
+//! # Capacity
+//!
+//! Extraction is CPU- and memory-heavy, so each driver has a fixed number of
+//! extraction slots per process, and only that many of its extractions run
+//! at once:
+//!
+//! | Driver | Slots | Setting |
+//! |---|---|---|
+//! | `anydoc` | 2 | `PAPERMUX_ANYDOC_SLOTS` ([`PaperMuxConfig::anydoc_slots`]) |
+//! | Each custom driver | 1 | [`PaperMuxConfig::driver_slots`], by driver name |
+//!
+//! Each driver's pool is independent, so a busy driver never holds up
+//! another. Every handler, job and command shares the application's pools,
+//! however the service is injected, resolved or cloned.
+//!
+//! A request that finds every slot busy waits for one, behind requests that
+//! arrived earlier. Up to 16 requests wait per driver (`PAPERMUX_MAX_WAITING`,
+//! [`PaperMuxConfig::max_waiting`]); beyond that a request fails at once with
+//! [`PaperMuxError::Overloaded`]. Configure them in Rust or the environment:
+//!
+//! ```no_run
+//! use laravel::Application;
+//! use papermux_laravel::PaperMuxConfig;
+//!
+//! Application::configure().with_config(|config, _| {
+//!     let papermux = config.section_mut::<PaperMuxConfig>();
+//!     papermux.anydoc_slots = 4;
+//!     papermux.driver_slots.insert("scanner".into(), 2);
+//!     papermux.max_waiting = 8;
+//! });
+//! ```
+//!
+//! A slot count of zero, or slots for a name that is not a registered custom
+//! driver, stops the application from booting with
+//! [`PaperMuxError::InvalidConfiguration`]. A waiting limit of zero rejects
+//! every request that finds the slots busy.
+//!
+//! A request's slot is reserved before its source is read, so waiting
+//! requests hold no document in memory, and an overloaded request reads
+//! nothing and runs no parser. PaperMux never retries it. Decide how to
+//! respond, for example by asking the client to try again:
+//!
+//! ```no_run
+//! # use papermux_laravel::{PaperMux, PaperMuxError};
+//! # async fn example(papermux: &PaperMux) -> laravel::Result<String> {
+//! match papermux.file("storage/app/report.pdf").markdown().await {
+//!     Ok(markdown) => Ok(markdown),
+//!     Err(PaperMuxError::Overloaded) => Ok("Busy, try again in a minute.".to_owned()),
+//!     Err(error) => Err(error.into()),
+//! }
+//! # }
+//! ```
+//!
+//! Returned with `?`, it responds with a `503`. Overload never means the
+//! extraction ran out of time: the request did not wait at all.
+//!
+//! A waiting request that is dropped, for example because its client
+//! disconnected, leaves the line at once without ever starting, and the
+//! requests behind it keep their order. Once an extraction has started,
+//! though, its slot belongs to the work, not the caller: a parser cannot be
+//! stopped partway, so if the caller stops waiting, the parser keeps its slot
+//! until it finishes or unwinds, and its result is discarded. The next
+//! request starts only then, so abandoned work never runs alongside more
+//! extractions than the configured limit.
+//!
+//! Slots bound how many documents are parsed at once, not how much memory
+//! each parse uses: together with the input size limit they make memory use
+//! predictable, not isolated. One large or hostile document can still
+//! exhaust the process.
+//!
 //! # Panics
 //!
 //! An unwinding panic while a driver extracts a document, built-in or
@@ -589,6 +662,7 @@ mod extraction;
 mod fake;
 mod format;
 mod options;
+mod pool;
 mod provider;
 mod source;
 

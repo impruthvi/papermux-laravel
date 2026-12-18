@@ -114,6 +114,11 @@ const MAX_NAME_LEN: usize = 64;
 /// [`laravel::task::spawn_blocking`], taking ownership of the bytes with
 /// [`Input::into_bytes`] rather than copying them.
 ///
+/// Each call holds one of the driver's extraction slots, one at a time
+/// unless the application configures more, until its future completes,
+/// even if the caller stops waiting for it. Await any blocking work rather
+/// than detaching it, so the slot covers it; see [Capacity](crate#capacity).
+///
 /// Return PaperMux's typed errors, such as
 /// [`InvalidDocument`](PaperMuxError::InvalidDocument) for damaged input or
 /// [`ExtractionFailed`](PaperMuxError::ExtractionFailed) otherwise, and keep
@@ -451,6 +456,11 @@ impl Drivers {
 
     fn get(&self, name: &str) -> Option<&Arc<Registered>> {
         self.registered.iter().find(|driver| driver.name == name)
+    }
+
+    /// The registered drivers' names.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.registered.iter().map(|driver| driver.name.as_str())
     }
 
     /// The first registration problem, if any.

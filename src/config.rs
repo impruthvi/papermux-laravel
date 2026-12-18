@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use laravel::config::Section;
 
 use crate::PaperMux;
@@ -18,8 +20,9 @@ use crate::PaperMux;
 /// ```
 ///
 /// The completed configuration is checked when the application boots, after
-/// every driver is registered. An unknown or unavailable default driver or a
-/// zero limit stops the application from starting with
+/// every driver is registered. An unknown or unavailable default driver, a
+/// zero input size limit, zero extraction slots, or slots for a name that is
+/// not a registered custom driver stop the application from starting with
 /// [`PaperMuxError::InvalidConfiguration`](crate::PaperMuxError::InvalidConfiguration).
 /// PaperMux never substitutes another driver.
 #[derive(Debug, Clone, Section)]
@@ -35,4 +38,43 @@ pub struct PaperMuxConfig {
     /// lower it but never raise it. It must be at least 1.
     #[env("PAPERMUX_MAX_INPUT_BYTES", default = PaperMux::DEFAULT_INPUT_SIZE_LIMIT)]
     pub max_input_bytes: u64,
+
+    /// Extraction slots for the built-in `anydoc` driver: how many AnyDoc
+    /// extractions run at once in this process (`PAPERMUX_ANYDOC_SLOTS`, 2
+    /// by default). It must be at least 1.
+    #[env("PAPERMUX_ANYDOC_SLOTS", default = PaperMux::DEFAULT_ANYDOC_SLOTS)]
+    pub anydoc_slots: u32,
+
+    /// Extraction slots for registered custom drivers, by driver name. A
+    /// driver not listed has
+    /// [`PaperMux::DEFAULT_DRIVER_SLOTS`](crate::PaperMux::DEFAULT_DRIVER_SLOTS)
+    /// (one). Each count must be at least 1, and each name a registered
+    /// custom driver; configure `anydoc` with
+    /// [`anydoc_slots`](Self::anydoc_slots) instead.
+    pub driver_slots: BTreeMap<String, u32>,
+
+    /// How many requests may wait for each driver's extraction slots
+    /// (`PAPERMUX_MAX_WAITING`, 16 by default). Beyond this a request fails
+    /// at once with
+    /// [`PaperMuxError::Overloaded`](crate::PaperMuxError::Overloaded). Zero
+    /// rejects every request that finds the slots busy.
+    #[env("PAPERMUX_MAX_WAITING", default = PaperMux::DEFAULT_MAX_WAITING)]
+    pub max_waiting: u32,
+}
+
+impl PaperMuxConfig {
+    /// The name of the built-in driver whose slots are `anydoc_slots`.
+    pub(crate) const ANYDOC: &'static str = "anydoc";
+
+    /// The extraction slots configured for a registered driver, or its
+    /// default.
+    pub(crate) fn slots(&self, driver: &str) -> u32 {
+        if driver == Self::ANYDOC {
+            return self.anydoc_slots;
+        }
+        self.driver_slots
+            .get(driver)
+            .copied()
+            .unwrap_or(PaperMux::DEFAULT_DRIVER_SLOTS)
+    }
 }
