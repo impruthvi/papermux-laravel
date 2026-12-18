@@ -4,7 +4,7 @@ use laravel::container::Inject;
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
 use papermux_laravel::{
-    InputFormat, InvalidInputReason, PaperMux, PaperMuxError, PaperMuxServiceProvider,
+    Capability, InputFormat, InvalidInputReason, PaperMux, PaperMuxError, PaperMuxServiceProvider,
 };
 
 fn fixture(name: &str) -> String {
@@ -216,6 +216,32 @@ fn assert_contains_all(case: &Case, markdown: &str) {
         };
         rest = &rest[at + expected.len()..];
     }
+}
+
+#[laravel::test(app = create)]
+async fn anydoc_advertises_exactly_the_formats_verified_here(app: Application) {
+    let papermux = app.resolve::<PaperMux>().await;
+
+    let advertised: Vec<InputFormat> = InputFormat::ALL
+        .iter()
+        .copied()
+        .filter(|&format| papermux.supports(format, Capability::Markdown))
+        .collect();
+    let verified: Vec<InputFormat> = CASES.iter().map(|case| case.format).collect();
+
+    for format in &advertised {
+        assert!(
+            verified.contains(format),
+            "{format:?} is advertised untested"
+        );
+    }
+    for format in &verified {
+        assert!(
+            advertised.contains(format),
+            "{format:?} is tested unadvertised"
+        );
+    }
+    assert_eq!(advertised.len(), verified.len(), "one case per format");
 }
 
 #[laravel::test(app = create)]

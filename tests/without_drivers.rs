@@ -11,8 +11,8 @@ use laravel::http::client::Attachment;
 use laravel::testing::prelude::*;
 use laravel::validation::Valid;
 use papermux_laravel::{
-    ConfigurationProblem, Driver, Input, PaperMux, PaperMuxError, PaperMuxServiceProvider,
-    RegistersDrivers,
+    ConfigurationProblem, Driver, Input, InputFormat, PaperMux, PaperMuxError,
+    PaperMuxServiceProvider, RegistersDrivers,
 };
 
 /// A standard installation: the provider and nothing else.
@@ -28,7 +28,13 @@ fn standard() -> ApplicationBuilder {
 struct Echo;
 
 impl Driver for Echo {
-    async fn markdown(&self, input: Input) -> Result<String, PaperMuxError> {
+    type Options = ();
+
+    fn supports(&self, _: InputFormat) -> bool {
+        true
+    }
+
+    async fn markdown(&self, input: Input, (): &()) -> Result<String, PaperMuxError> {
         Ok(String::from_utf8_lossy(input.bytes()).into_owned())
     }
 }

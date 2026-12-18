@@ -36,16 +36,16 @@ impl Source {
         }
     }
 
-    /// Resolves the format, then reads at most `limit` bytes of the source.
+    /// Reads at most `limit` bytes of the source as the already resolved
+    /// `format`.
     ///
-    /// Every rejection happens here, so a driver never sees partial,
-    /// oversized or contradicted input.
-    pub(crate) async fn resolve(
+    /// Every rejection of the content happens here, so a driver never sees
+    /// partial, oversized or contradicted input.
+    pub(crate) async fn read(
         self,
-        hint: Option<InputFormat>,
+        format: InputFormat,
         limit: u64,
     ) -> Result<Input, PaperMuxError> {
-        let format = self.format(hint)?;
         let bytes = match self {
             Self::Bytes(bytes) if exceeds(bytes.len(), limit) => {
                 return Err(PaperMuxError::InputTooLarge { limit });
@@ -72,7 +72,7 @@ impl Source {
     ///
     /// An explicit hint takes precedence, so a filename is consulted only
     /// without one.
-    fn format(&self, hint: Option<InputFormat>) -> Result<InputFormat, PaperMuxError> {
+    pub(crate) fn format(&self, hint: Option<InputFormat>) -> Result<InputFormat, PaperMuxError> {
         let format = match (hint, self) {
             (Some(hint), _) => Some(hint),
             (None, Self::File(path)) => InputFormat::from_path(path)?,

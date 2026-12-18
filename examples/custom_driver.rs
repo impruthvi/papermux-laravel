@@ -3,8 +3,10 @@
 //! Two drivers render CSV as Markdown in different shapes: `csv-table` as a
 //! table and `csv-records` as a section per record. The application
 //! registers both, picks one as its default and overrides it for a single
-//! extraction. A second application switches the default, and the same
-//! extraction call follows it.
+//! extraction. It asks which formats each driver supports before
+//! extracting, passes `csv-records` its typed options, and shows requests
+//! rejected before any source is read or parser runs. A second application
+//! switches the default, and the same extraction call follows it.
 //!
 //! ```shell
 //! cargo run --example custom_driver --no-default-features
@@ -13,7 +15,8 @@
 use laravel::Application;
 use laravel::foundation::ApplicationBuilder;
 use papermux_laravel::{
-    Driver, Input, InputFormat, PaperMux, PaperMuxError, PaperMuxServiceProvider, RegistersDrivers,
+    Capability, Driver, Input, InputFormat, OptionsProblem, PaperMux, PaperMuxError,
+    PaperMuxServiceProvider, RegistersDrivers,
 };
 
 /// A berth manifest with a quoted comma, an escaped quote, a line break in a
@@ -30,7 +33,13 @@ Tern | II,2,\"Lamp oil
 struct CsvTable;
 
 impl Driver for CsvTable {
-    async fn markdown(&self, input: Input) -> Result<String, PaperMuxError> {
+    type Options = ();
+
+    fn supports(&self, format: InputFormat) -> bool {
+        format == InputFormat::Csv
+    }
+
+    async fn markdown(&self, input: Input, (): &()) -> Result<String, PaperMuxError> {
         let rows = parse(input).await?;
         let Some((header, records)) = rows.split_first() else {
             return Ok(String::new());
@@ -51,19 +60,52 @@ impl Driver for CsvTable {
     }
 }
 
+/// `csv-records` options: settings only this driver understands.
+pub struct RecordOptions {
+    /// The Markdown heading level of each record's title, 1 to 6.
+    pub heading_level: u8,
+}
+
+impl Default for RecordOptions {
+    fn default() -> Self {
+        Self { heading_level: 2 }
+    }
+}
+
 /// Renders each CSV record as a section, titled by its first field, listing
 /// the remaining fields by column name.
 struct CsvRecords;
 
 impl Driver for CsvRecords {
-    async fn markdown(&self, input: Input) -> Result<String, PaperMuxError> {
+    type Options = RecordOptions;
+
+    fn supports(&self, format: InputFormat) -> bool {
+        format == InputFormat::Csv
+    }
+
+    /// Runs before the source is read, so a bad level costs no I/O.
+    fn validate(&self, options: &RecordOptions, _: InputFormat) -> Result<(), OptionsProblem> {
+        if !(1..=6).contains(&options.heading_level) {
+            return Err(OptionsProblem::InvalidValue {
+                option: "heading_level",
+            });
+        }
+        Ok(())
+    }
+
+    async fn markdown(
+        &self,
+        input: Input,
+        options: &RecordOptions,
+    ) -> Result<String, PaperMuxError> {
+        let heading = "#".repeat(usize::from(options.heading_level));
         let rows = parse(input).await?;
         let Some((header, records)) = rows.split_first() else {
             return Ok(String::new());
         };
         let mut sections = Vec::with_capacity(records.len());
         for record in records {
-            let mut section = format!("## {}\n\n", inline(&record[0]));
+            let mut section = format!("{heading} {}\n\n", inline(&record[0]));
             for (column, value) in header.iter().zip(record).skip(1) {
                 let (column, value) = (inline(column), inline(value));
                 section.push_str(&format!("- **{column}:** {value}\n"));
@@ -81,11 +123,9 @@ fn inline(field: &str) -> String {
 }
 
 /// Parses the input as CSV on a blocking thread, taking the bytes without
-/// copying them. Both drivers support only CSV.
+/// copying them. Both drivers declare only CSV, so PaperMux never hands
+/// them anything else.
 async fn parse(input: Input) -> Result<Vec<Vec<String>>, PaperMuxError> {
-    if input.format() != InputFormat::Csv {
-        return Err(PaperMuxError::UnsupportedFormat);
-    }
     let bytes = input.into_bytes();
     laravel::task::spawn_blocking(move || {
         let text = std::str::from_utf8(&bytes).map_err(|_| PaperMuxError::InvalidDocument)?;
@@ -171,10 +211,21 @@ async fn demo(default_driver: &str) -> Result<(), PaperMuxError> {
         println!("{}", manifest(&papermux).await?);
 
         if default_driver == "csv-table" {
-            println!("==> `csv-records` for one extraction only\n");
+            let formats: Vec<InputFormat> = InputFormat::ALL
+                .iter()
+                .copied()
+                .filter(|&format| papermux.supports(format, Capability::Markdown))
+                .collect();
+            let records_docx =
+                papermux.driver_supports("csv-records", InputFormat::Docx, Capability::Markdown)?;
+            println!("==> Formats the default driver extracts: {formats:?}");
+            println!("==> Does `csv-records` extract DOCX? {records_docx}\n");
+
+            println!("==> `csv-records` for one extraction only, with its options\n");
             let records = papermux
                 .bytes(MANIFEST.as_bytes(), InputFormat::Csv)
                 .driver("csv-records")
+                .options(RecordOptions { heading_level: 3 })
                 .markdown()
                 .await?;
             println!("{records}");
@@ -182,11 +233,25 @@ async fn demo(default_driver: &str) -> Result<(), PaperMuxError> {
             println!("==> The next extraction uses the default again\n");
             println!("{}", manifest(&papermux).await?);
 
-            let docx = papermux
-                .bytes(b"PK\x03\x04".as_slice(), InputFormat::Docx)
+            // Each rejection below happens before any source is read or
+            // parser runs.
+            let docx = papermux.file("storage/app/minutes.docx").markdown().await;
+            println!("==> A DOCX the CSV drivers do not support: {docx:?}\n");
+
+            let level = papermux
+                .bytes(MANIFEST.as_bytes(), InputFormat::Csv)
+                .driver("csv-records")
+                .options(RecordOptions { heading_level: 9 })
                 .markdown()
                 .await;
-            println!("==> A DOCX the CSV drivers do not support: {docx:?}\n");
+            println!("==> An option value the driver rejects: {level:?}\n");
+
+            let misdirected = papermux
+                .bytes(MANIFEST.as_bytes(), InputFormat::Csv)
+                .options(RecordOptions::default())
+                .markdown()
+                .await;
+            println!("==> `csv-records` options given to `csv-table`: {misdirected:?}\n");
 
             let unknown = papermux
                 .bytes(MANIFEST.as_bytes(), InputFormat::Csv)

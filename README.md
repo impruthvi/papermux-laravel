@@ -81,7 +81,7 @@ A value that does not parse, such as `PAPERMUX_MAX_INPUT_BYTES=25MB`, is rejecte
 
 ### Custom drivers
 
-A driver adapts an engine to PaperMux. Implement `Driver`, whose one required operation is Markdown:
+A driver adapts an engine to PaperMux. Implement `Driver`, whose one required operation is Markdown. It declares which formats it extracts, and the typed options it takes (`()` for none):
 
 ```rust
 use papermux_laravel::{Driver, Input, InputFormat, PaperMuxError};
@@ -89,17 +89,20 @@ use papermux_laravel::{Driver, Input, InputFormat, PaperMuxError};
 pub struct CsvLines;
 
 impl Driver for CsvLines {
-    async fn markdown(&self, input: Input) -> Result<String, PaperMuxError> {
-        if input.format() != InputFormat::Csv {
-            return Err(PaperMuxError::UnsupportedFormat);
-        }
+    type Options = ();
+
+    fn supports(&self, format: InputFormat) -> bool {
+        format == InputFormat::Csv
+    }
+
+    async fn markdown(&self, input: Input, (): &()) -> Result<String, PaperMuxError> {
         let text = std::str::from_utf8(input.bytes()).map_err(|_| PaperMuxError::InvalidDocument)?;
         Ok(text.lines().map(|line| format!("- {line}\n")).collect())
     }
 }
 ```
 
-A driver receives an `Input`: the document's bytes, already read within the input size limit, and its resolved `InputFormat`, already checked against the content's container signature. It never handles paths, uploads, storage disks or limits, so the same driver works for every source. One driver instance serves every extraction, concurrently, so it must be `Send + Sync`. Run parsing that takes more than a few microseconds on a blocking thread with `laravel::task::spawn_blocking`, taking the bytes with `input.into_bytes()` rather than copying them. Return PaperMux's typed errors (`UnsupportedFormat`, `InvalidDocument`, `ExtractionFailed` and so on) and keep engine messages, which can quote the document, out of them. A panic in a driver is not caught: it unwinds into the caller like any other panic. To unit-test a driver without an application, build its input with `Input::new(bytes, format)`.
+PaperMux asks `supports` before reading the source, so a driver only ever receives formats it declared; answer quickly, consistently and without I/O. A driver receives an `Input`: the document's bytes, already read within the input size limit, and its resolved `InputFormat`, already checked against the content's container signature. It never handles paths, uploads, storage disks or limits, so the same driver works for every source. One driver instance serves every extraction, concurrently, so it must be `Send + Sync`. Run parsing that takes more than a few microseconds on a blocking thread with `laravel::task::spawn_blocking`, taking the bytes with `input.into_bytes()` rather than copying them. Return PaperMux's typed errors (`InvalidDocument`, `ExtractionFailed` and so on) and keep engine messages, which can quote the document, out of them. A panic in a driver is not caught: it unwinds into the caller like any other panic. To unit-test a driver without an application, build its input with `Input::new(bytes, format)`.
 
 Register drivers by name in the application's `with_services` callback, or from a package's service provider `register` method, with the `RegistersDrivers` extension:
 
@@ -134,6 +137,91 @@ let markdown = papermux
 
 The selection belongs to that request alone: the shared service and its default driver are unchanged, so overlapping and later extractions keep their own selection. `driver` chains with `format` and `max_input_bytes` in any order. An unregistered name fails with `PaperMuxError::UnknownDriver`, and a built-in driver whose feature is disabled with `DriverUnavailable`. Either is reported before the source is opened, read or parsed. PaperMux never falls back to another driver.
 
+### Discovering capabilities
+
+Every driver extracts Markdown, but not necessarily from every format. Ask before offering a choice to a user or accepting a document:
+
+```rust
+use papermux_laravel::{Capability, InputFormat};
+
+// The default driver.
+if papermux.supports(InputFormat::Pdf, Capability::Markdown) { /* offer PDF */ }
+
+// A driver an extraction would select by name. An unregistered name is
+// `UnknownDriver`; a compiled-out built-in driver is `DriverUnavailable`.
+let csv = papermux.driver_supports("csv-lines", InputFormat::Csv, Capability::Markdown)?;
+
+// Every format the default driver extracts.
+let formats: Vec<InputFormat> = InputFormat::ALL
+    .iter()
+    .copied()
+    .filter(|&format| papermux.supports(format, Capability::Markdown))
+    .collect();
+```
+
+Discovery reads no document and runs no parser. It asks the driver's own `supports` declaration, the same one every extraction is checked against, so the answer always matches what extraction does: an unsupported request fails with `UnsupportedFormat` before its source is read, and a supported one reaches the selected driver. Support is about the format, not a particular document, which can still be damaged. Markdown is the only `Capability` in this release.
+
+### Driver options
+
+Settings every extraction has (`format`, `max_input_bytes`, `driver`) are methods on the request. Settings only one engine understands are the driver's own typed `Options`, a plain Rust struct:
+
+```rust
+use papermux_laravel::{Driver, Input, InputFormat, OptionsProblem, PaperMuxError};
+
+#[derive(Default)]
+pub struct RowOptions {
+    /// The field separator; a comma unless set.
+    pub delimiter: Option<char>,
+}
+
+impl Driver for CsvRows {
+    type Options = RowOptions;
+
+    fn supports(&self, format: InputFormat) -> bool {
+        format == InputFormat::Csv
+    }
+
+    /// Runs before the source is read. Name the option, never its value.
+    fn validate(&self, options: &RowOptions, _: InputFormat) -> Result<(), OptionsProblem> {
+        match options.delimiter {
+            Some('"' | '\n' | '\r') => Err(OptionsProblem::InvalidValue { option: "delimiter" }),
+            _ => Ok(()),
+        }
+    }
+
+    async fn markdown(&self, input: Input, options: &RowOptions) -> Result<String, PaperMuxError> {
+        let delimiter = options.delimiter.unwrap_or(',');
+        // ...
+    }
+}
+```
+
+Pass them to one extraction:
+
+```rust
+let markdown = papermux
+    .file("storage/app/manifest.csv")
+    .driver("csv-rows")
+    .options(RowOptions { delimiter: Some(';') })
+    .markdown()
+    .await?;
+```
+
+An extraction without options gives the driver `RowOptions::default()`. Options are checked against whichever driver is selected when the output is requested, before the source is read: another type, such as options meant for another driver, fails with `InvalidOptions { problem: OptionsProblem::Mismatched }`, and a value the driver rejects with `OptionsProblem::InvalidValue { option }`. Options are never ignored or handed to another driver, and they belong to their extraction alone: the service, overlapping and later extractions never see them. Common settings apply whatever the options say. The built-in `anydoc` driver takes no options, since its engine has none.
+
+### What is checked before parsing
+
+When an output is requested, PaperMux checks, in order, everything that can be known without the document: the selected driver exists, the format resolves from its hint or filename, the driver supports Markdown for it, and the options are the driver's and pass its validation. Only then is the source read within the input size limit and checked against the format, and only then is the selected driver called, once. A rejected request opens no file, touches no disk, reads no upload and runs no parser, and PaperMux never retries, switches drivers or returns another output:
+
+```rust
+match papermux.upload(file).driver("csv-rows").markdown().await {
+    Ok(markdown) => Ok(markdown),
+    Err(PaperMuxError::UnsupportedFormat) => Err(/* ask for a CSV file */),
+    Err(PaperMuxError::InvalidOptions { problem }) => Err(/* report `problem` */),
+    Err(error) => Err(error.into()),
+}
+```
+
 ### Custom-only installations
 
 Without default features, PaperMux depends on no engine, and AnyDoc is not compiled:
@@ -143,7 +231,7 @@ Without default features, PaperMux depends on no engine, and AnyDoc is not compi
 papermux-laravel = { version = "0.1", default-features = false }
 ```
 
-The default driver setting is still `anydoc`, which such a build lacks, so register a driver and make it the default, or the application will not boot. The [`custom_driver` example](examples/custom_driver.rs) is a complete custom-only application: two CSV drivers, a configured default, a per-extraction override and a switched default under an unchanged call.
+The default driver setting is still `anydoc`, which such a build lacks, so register a driver and make it the default, or the application will not boot. The [`custom_driver` example](examples/custom_driver.rs) is a complete custom-only application: two CSV drivers, a configured default, a per-extraction override, capability discovery, typed options and a switched default under an unchanged call.
 
 ```shell
 cargo run --example custom_driver --no-default-features
@@ -305,7 +393,8 @@ The limit counts source bytes only. It does not bound decompression or parser me
 | Error | Status | Meaning |
 |---|---|---|
 | `InputTooLarge` | 413 | The source exceeds the input size limit |
-| `UnsupportedFormat` | 415 | The file's extension names no supported format |
+| `UnsupportedFormat` | 415 | The file's extension names no supported format, or the selected driver does not extract the format |
+| `InvalidOptions` | 422 | The options are not the selected driver's, or it rejected a value; names the option, never its value |
 | `InvalidInput` | 422 | No format hint, or content that contradicts it, rejected before parsing |
 | `InvalidDocument` | 422 | A damaged, incomplete or encrypted document in a supported format |
 | `NeedsOcr` | 422 | PDF pages are scanned or image-only |

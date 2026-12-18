@@ -6,25 +6,41 @@ use crate::{Driver, Input, InputFormat, InvalidInputReason, PaperMuxError};
 /// Extracts Markdown in process with the AnyDoc library.
 pub(crate) struct AnyDoc;
 
+/// The engine format AnyDoc parses an input format as, or `None` for a
+/// format it does not extract. This one mapping decides both what the
+/// driver advertises and which parser runs, so the two cannot drift apart.
+fn engine_format(format: InputFormat) -> Option<anydoc::Format> {
+    // XLSX and XLS share AnyDoc's Excel parser; their different containers
+    // were already told apart by signature.
+    Some(match format {
+        InputFormat::Docx => anydoc::Format::Docx,
+        InputFormat::Doc => anydoc::Format::Doc,
+        InputFormat::Odt => anydoc::Format::Odt,
+        InputFormat::Rtf => anydoc::Format::Rtf,
+        InputFormat::Epub => anydoc::Format::Epub,
+        InputFormat::Pdf => anydoc::Format::Pdf,
+        InputFormat::Xlsx | InputFormat::Xls => anydoc::Format::Excel,
+        InputFormat::Ods => anydoc::Format::Ods,
+        InputFormat::Csv => anydoc::Format::Csv,
+        InputFormat::Pptx => anydoc::Format::Pptx,
+        InputFormat::Ppt => anydoc::Format::Ppt,
+        InputFormat::Odp => anydoc::Format::Odp,
+    })
+}
+
 impl Driver for AnyDoc {
-    async fn markdown(&self, input: Input) -> Result<String, PaperMuxError> {
+    /// AnyDoc's conversion takes nothing but the document and its format.
+    type Options = ();
+
+    fn supports(&self, format: InputFormat) -> bool {
+        engine_format(format).is_some()
+    }
+
+    async fn markdown(&self, input: Input, (): &()) -> Result<String, PaperMuxError> {
         let resolved = input.format();
-        // XLSX and XLS share AnyDoc's Excel parser; their different containers
-        // were already told apart by signature.
-        let format = match resolved {
-            InputFormat::Docx => anydoc::Format::Docx,
-            InputFormat::Doc => anydoc::Format::Doc,
-            InputFormat::Odt => anydoc::Format::Odt,
-            InputFormat::Rtf => anydoc::Format::Rtf,
-            InputFormat::Epub => anydoc::Format::Epub,
-            InputFormat::Pdf => anydoc::Format::Pdf,
-            InputFormat::Xlsx | InputFormat::Xls => anydoc::Format::Excel,
-            InputFormat::Ods => anydoc::Format::Ods,
-            InputFormat::Csv => anydoc::Format::Csv,
-            InputFormat::Pptx => anydoc::Format::Pptx,
-            InputFormat::Ppt => anydoc::Format::Ppt,
-            InputFormat::Odp => anydoc::Format::Odp,
-        };
+        // PaperMux asks `supports` before reading, so this only fails for an
+        // input built directly.
+        let format = engine_format(resolved).ok_or(PaperMuxError::UnsupportedFormat)?;
         let bytes = input.into_bytes();
         laravel::task::spawn_blocking(move || {
             // Formats sharing a ZIP or OLE container are told apart by the

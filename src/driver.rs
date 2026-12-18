@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use laravel::container::Registrar;
 
-use crate::{ConfigurationProblem, InputFormat, PaperMuxError};
+use crate::options::ExtractionOptions;
+use crate::{Capability, ConfigurationProblem, InputFormat, OptionsProblem, PaperMuxError};
 
 /// The names of PaperMux's built-in drivers. They are reserved whether or not
 /// their Cargo feature is enabled, so enabling one later cannot change what an
@@ -22,13 +23,15 @@ const MAX_NAME_LEN: usize = 64;
 
 /// An adapter that makes an engine available through PaperMux.
 ///
-/// Markdown is the one operation every driver offers. A driver may support
-/// only some [`InputFormat`]s and should fail the others with
-/// [`PaperMuxError::UnsupportedFormat`].
+/// Markdown is the one operation every driver offers, though not necessarily
+/// for every [`InputFormat`]: [`supports`](Self::supports) declares which.
+/// PaperMux asks it before reading the source, so a driver is only ever
+/// called with a format it declared, and callers can ask the same question
+/// with [`PaperMux::supports`](crate::PaperMux::supports) before extracting.
 ///
 /// A driver is shared by every extraction in the application, possibly at
 /// the same time, so it must be `Send + Sync` and should keep per-extraction
-/// state on the stack. Implement the method as an `async fn`:
+/// state on the stack. Implement `markdown` as an `async fn`:
 ///
 /// ```
 /// use papermux_laravel::{Driver, Input, InputFormat, PaperMuxError};
@@ -37,16 +40,72 @@ const MAX_NAME_LEN: usize = 64;
 /// struct CsvRows;
 ///
 /// impl Driver for CsvRows {
-///     async fn markdown(&self, input: Input) -> Result<String, PaperMuxError> {
-///         if input.format() != InputFormat::Csv {
-///             return Err(PaperMuxError::UnsupportedFormat);
-///         }
+///     type Options = ();
+///
+///     fn supports(&self, format: InputFormat) -> bool {
+///         format == InputFormat::Csv
+///     }
+///
+///     async fn markdown(&self, input: Input, (): &()) -> Result<String, PaperMuxError> {
 ///         let text = std::str::from_utf8(input.bytes())
 ///             .map_err(|_| PaperMuxError::InvalidDocument)?;
 ///         Ok(text.lines().map(|row| format!("- {row}\n")).collect())
 ///     }
 /// }
 /// ```
+///
+/// # Options
+///
+/// Settings every extraction has, such as the format hint and input size
+/// limit, belong to PaperMux. Settings only one engine understands belong in
+/// the driver's own [`Options`](Self::Options) type, a plain Rust struct
+/// that callers pass with [`Extraction::options`](crate::Extraction::options).
+/// [`validate`](Self::validate) can reject values, or options that do not
+/// apply to the format, before the source is read:
+///
+/// ```
+/// use papermux_laravel::{Driver, Input, InputFormat, OptionsProblem, PaperMuxError};
+///
+/// /// How `csv-rows` renders a row.
+/// #[derive(Default)]
+/// pub struct RowOptions {
+///     /// The field separator; a comma unless set.
+///     pub delimiter: Option<char>,
+/// }
+///
+/// struct CsvRows;
+///
+/// impl Driver for CsvRows {
+///     type Options = RowOptions;
+///
+///     fn supports(&self, format: InputFormat) -> bool {
+///         format == InputFormat::Csv
+///     }
+///
+///     fn validate(&self, options: &RowOptions, _: InputFormat) -> Result<(), OptionsProblem> {
+///         match options.delimiter {
+///             Some('"' | '\n' | '\r') => Err(OptionsProblem::InvalidValue { option: "delimiter" }),
+///             _ => Ok(()),
+///         }
+///     }
+///
+///     async fn markdown(&self, input: Input, options: &RowOptions) -> Result<String, PaperMuxError> {
+///         let delimiter = options.delimiter.unwrap_or(',');
+///         let text = std::str::from_utf8(input.bytes())
+///             .map_err(|_| PaperMuxError::InvalidDocument)?;
+///         Ok(text
+///             .lines()
+///             .map(|row| format!("- {}\n", row.split(delimiter).collect::<Vec<_>>().join(" / ")))
+///             .collect())
+///     }
+/// }
+/// ```
+///
+/// An extraction that passes no options gives the driver
+/// `Options::default()`. Options of any other type, such as another driver's,
+/// are rejected with [`OptionsProblem::Mismatched`] rather than ignored.
+///
+/// # Running and failing
 ///
 /// The future runs on an async worker thread. Move parsing that takes more
 /// than a few microseconds onto a blocking thread with
@@ -63,8 +122,46 @@ const MAX_NAME_LEN: usize = 64;
 /// handler, job or command awaiting the extraction, like any other panic in
 /// application code.
 pub trait Driver: Send + Sync + 'static {
-    /// Extracts the document as Markdown.
-    fn markdown(&self, input: Input) -> impl Future<Output = Result<String, PaperMuxError>> + Send;
+    /// The options a caller can give one extraction with this driver: a
+    /// typed struct of engine-specific settings, or `()` for a driver that
+    /// takes none.
+    ///
+    /// Its `Default` is what the driver receives when an extraction passes
+    /// no options, so it should describe the driver's ordinary behavior and
+    /// be valid for every supported format.
+    type Options: Default + Send + Sync + 'static;
+
+    /// Whether the driver extracts Markdown from documents in this format.
+    ///
+    /// PaperMux calls this before reading the source, both for an
+    /// extraction and for [`PaperMux::supports`](crate::PaperMux::supports),
+    /// so the answer decides both what is advertised and what runs. Answer
+    /// from the driver's own declaration: quickly, the same way every time,
+    /// without I/O.
+    fn supports(&self, format: InputFormat) -> bool;
+
+    /// Checks the options a caller gave an extraction, for the resolved
+    /// format, before the source is read.
+    ///
+    /// Reject a value the engine cannot use, or an option that does not
+    /// apply to the format, with [`OptionsProblem::InvalidValue`] naming the
+    /// option. Its value is never shown. The default accepts any options.
+    ///
+    /// Default options, used when an extraction passes none, are not
+    /// validated, so make `Options::default()` valid for every format
+    /// [`supports`](Self::supports) declares.
+    fn validate(&self, options: &Self::Options, format: InputFormat) -> Result<(), OptionsProblem> {
+        let _ = (options, format);
+        Ok(())
+    }
+
+    /// Extracts the document as Markdown, with the extraction's options or
+    /// their default.
+    fn markdown(
+        &self,
+        input: Input,
+        options: &Self::Options,
+    ) -> impl Future<Output = Result<String, PaperMuxError>> + Send;
 }
 
 /// A document resolved for a driver.
@@ -132,12 +229,51 @@ type MarkdownFuture<'a> = Pin<Box<dyn Future<Output = Result<String, PaperMuxErr
 
 /// [`Driver`] in a form that can be stored behind a pointer.
 trait AnyDriver: Send + Sync {
-    fn markdown(&self, input: Input) -> MarkdownFuture<'_>;
+    fn supports(&self, format: InputFormat) -> bool;
+    fn check_options(
+        &self,
+        options: Option<&ExtractionOptions>,
+        format: InputFormat,
+    ) -> Result<(), OptionsProblem>;
+    fn markdown(&self, input: Input, options: Option<ExtractionOptions>) -> MarkdownFuture<'_>;
 }
 
 impl<D: Driver> AnyDriver for D {
-    fn markdown(&self, input: Input) -> MarkdownFuture<'_> {
-        Box::pin(Driver::markdown(self, input))
+    fn supports(&self, format: InputFormat) -> bool {
+        Driver::supports(self, format)
+    }
+
+    fn check_options(
+        &self,
+        options: Option<&ExtractionOptions>,
+        format: InputFormat,
+    ) -> Result<(), OptionsProblem> {
+        match options {
+            None => Ok(()),
+            Some(options) => {
+                let options = options
+                    .get::<D::Options>()
+                    .ok_or(OptionsProblem::Mismatched)?;
+                Driver::validate(self, options, format)
+            }
+        }
+    }
+
+    fn markdown(&self, input: Input, options: Option<ExtractionOptions>) -> MarkdownFuture<'_> {
+        Box::pin(async move {
+            match options {
+                None => Driver::markdown(self, input, &D::Options::default()).await,
+                Some(options) => {
+                    let options =
+                        options
+                            .get::<D::Options>()
+                            .ok_or(PaperMuxError::InvalidOptions {
+                                problem: OptionsProblem::Mismatched,
+                            })?;
+                    Driver::markdown(self, input, options).await
+                }
+            }
+        })
     }
 }
 
@@ -152,8 +288,33 @@ impl Registered {
         &self.name
     }
 
-    pub(crate) async fn markdown(&self, input: Input) -> Result<String, PaperMuxError> {
-        self.driver.markdown(input).await
+    /// Whether the driver offers the capability for the format. Asks the
+    /// driver's own declaration, never reads or parses a document.
+    pub(crate) fn supports(&self, format: InputFormat, capability: Capability) -> bool {
+        match capability {
+            Capability::Markdown => self.driver.supports(format),
+        }
+    }
+
+    /// Checks the extraction's options against the driver's options type,
+    /// then lets the driver validate them for the format, without reading or
+    /// parsing a document.
+    pub(crate) fn check_options(
+        &self,
+        options: Option<&ExtractionOptions>,
+        format: InputFormat,
+    ) -> Result<(), PaperMuxError> {
+        self.driver
+            .check_options(options, format)
+            .map_err(|problem| PaperMuxError::InvalidOptions { problem })
+    }
+
+    pub(crate) async fn markdown(
+        &self,
+        input: Input,
+        options: Option<ExtractionOptions>,
+    ) -> Result<String, PaperMuxError> {
+        self.driver.markdown(input, options).await
     }
 }
 
@@ -289,7 +450,9 @@ fn is_valid_name(name: &str) -> bool {
 /// use papermux_laravel::{PaperMuxServiceProvider, RegistersDrivers};
 /// # struct Scanner;
 /// # impl papermux_laravel::Driver for Scanner {
-/// #     async fn markdown(&self, _: papermux_laravel::Input)
+/// #     type Options = ();
+/// #     fn supports(&self, _: papermux_laravel::InputFormat) -> bool { true }
+/// #     async fn markdown(&self, _: papermux_laravel::Input, (): &())
 /// #         -> Result<String, papermux_laravel::PaperMuxError> { Ok(String::new()) }
 /// # }
 ///

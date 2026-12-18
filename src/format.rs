@@ -84,6 +84,37 @@ impl Signature {
 }
 
 impl InputFormat {
+    /// Every input format, in declaration order, for example to offer only
+    /// the formats a driver supports:
+    ///
+    /// ```no_run
+    /// # use papermux_laravel::{Capability, InputFormat, PaperMux};
+    /// # fn example(papermux: &PaperMux) {
+    /// let choices: Vec<InputFormat> = InputFormat::ALL
+    ///     .iter()
+    ///     .copied()
+    ///     .filter(|&format| papermux.supports(format, Capability::Markdown))
+    ///     .collect();
+    /// # }
+    /// ```
+    ///
+    /// Later releases may add formats, so do not rely on its length.
+    pub const ALL: &'static [Self] = &[
+        Self::Docx,
+        Self::Doc,
+        Self::Odt,
+        Self::Rtf,
+        Self::Epub,
+        Self::Pdf,
+        Self::Xlsx,
+        Self::Xls,
+        Self::Ods,
+        Self::Csv,
+        Self::Pptx,
+        Self::Ppt,
+        Self::Odp,
+    ];
+
     /// The format a filename's extension names, matched case-insensitively,
     /// or `None` for a file without an extension.
     ///
@@ -154,5 +185,35 @@ impl InputFormat {
                 .iter()
                 .any(|signature| signature.opens(bytes)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InputFormat;
+
+    #[test]
+    fn all_lists_every_format_once_in_declaration_order() {
+        // Exhaustive, so adding a variant fails to compile until it is
+        // given a position here and in `ALL`.
+        let position = |format| match format {
+            InputFormat::Docx => 0,
+            InputFormat::Doc => 1,
+            InputFormat::Odt => 2,
+            InputFormat::Rtf => 3,
+            InputFormat::Epub => 4,
+            InputFormat::Pdf => 5,
+            InputFormat::Xlsx => 6,
+            InputFormat::Xls => 7,
+            InputFormat::Ods => 8,
+            InputFormat::Csv => 9,
+            InputFormat::Pptx => 10,
+            InputFormat::Ppt => 11,
+            InputFormat::Odp => 12,
+        };
+
+        let positions: Vec<usize> = InputFormat::ALL.iter().map(|&f| position(f)).collect();
+
+        assert_eq!(positions, (0..13).collect::<Vec<_>>());
     }
 }

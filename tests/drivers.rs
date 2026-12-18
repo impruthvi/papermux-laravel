@@ -47,7 +47,13 @@ struct Recording {
 }
 
 impl Driver for Recording {
-    async fn markdown(&self, input: Input) -> Result<String, PaperMuxError> {
+    type Options = ();
+
+    fn supports(&self, _: InputFormat) -> bool {
+        true
+    }
+
+    async fn markdown(&self, input: Input, (): &()) -> Result<String, PaperMuxError> {
         let call = Call {
             driver: self.name,
             format: input.format(),
@@ -601,7 +607,13 @@ struct Rendezvous {
 }
 
 impl Driver for Rendezvous {
-    async fn markdown(&self, input: Input) -> Result<String, PaperMuxError> {
+    type Options = ();
+
+    fn supports(&self, _: InputFormat) -> bool {
+        true
+    }
+
+    async fn markdown(&self, input: Input, (): &()) -> Result<String, PaperMuxError> {
         self.arrived.send_modify(|arrived| *arrived += 1);
         self.arrived
             .subscribe()

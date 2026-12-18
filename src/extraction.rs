@@ -5,8 +5,11 @@ use std::sync::Arc;
 use laravel::http::UploadedFile;
 
 use crate::driver::{Registered, Unselectable};
+use crate::options::ExtractionOptions;
 use crate::source::Source;
-use crate::{ConfigurationProblem, Drivers, InputFormat, PaperMuxConfig, PaperMuxError};
+use crate::{
+    Capability, ConfigurationProblem, Drivers, InputFormat, PaperMuxConfig, PaperMuxError,
+};
 
 /// The injectable extraction service.
 ///
@@ -67,6 +70,60 @@ impl PaperMux {
             default_driver,
             input_size_limit: config.max_input_bytes,
         })
+    }
+
+    /// Whether the default driver offers the capability for the format.
+    ///
+    /// Ask before offering a choice to a user or accepting a document.
+    /// Discovery reads no document and runs no parser: it asks the driver's
+    /// own declaration, the same one every extraction is checked against
+    /// before its source is read. An extraction PaperMux reports unsupported
+    /// fails with [`UnsupportedFormat`](PaperMuxError::UnsupportedFormat)
+    /// instead of reaching the driver.
+    ///
+    /// ```no_run
+    /// # use papermux_laravel::{Capability, InputFormat, PaperMux, PaperMuxError};
+    /// # async fn example(papermux: &PaperMux, document: Vec<u8>) -> Result<(), PaperMuxError> {
+    /// if papermux.supports(InputFormat::Pdf, Capability::Markdown) {
+    ///     let markdown = papermux.bytes(document, InputFormat::Pdf).markdown().await?;
+    /// #   let _ = markdown;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Support says nothing about a particular document: a supported
+    /// extraction can still fail, for example because the document is
+    /// damaged.
+    pub fn supports(&self, format: InputFormat, capability: Capability) -> bool {
+        self.default_driver.supports(format, capability)
+    }
+
+    /// Whether the named driver offers the capability for the format, for
+    /// an extraction that selects it with [`Extraction::driver`].
+    ///
+    /// The name is resolved as an extraction resolves it: an unregistered
+    /// name fails with [`UnknownDriver`](PaperMuxError::UnknownDriver), and a
+    /// built-in driver whose Cargo feature is not enabled with
+    /// [`DriverUnavailable`](PaperMuxError::DriverUnavailable). Like
+    /// [`supports`](Self::supports), it reads no document and runs no
+    /// parser.
+    ///
+    /// ```no_run
+    /// # use papermux_laravel::{Capability, InputFormat, PaperMux, PaperMuxError};
+    /// # fn example(papermux: &PaperMux) -> Result<(), PaperMuxError> {
+    /// let pdfs = papermux.driver_supports("scanner", InputFormat::Pdf, Capability::Markdown)?;
+    /// # let _ = pdfs;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn driver_supports(
+        &self,
+        driver: &str,
+        format: InputFormat,
+        capability: Capability,
+    ) -> Result<bool, PaperMuxError> {
+        Ok(self.drivers.select(driver)?.supports(format, capability))
     }
 
     /// Starts an extraction from a local file. Nothing is read until an
@@ -139,6 +196,7 @@ impl PaperMux {
             input_size_limit: self.input_size_limit,
             driver: Ok(Arc::clone(&self.default_driver)),
             drivers: Arc::clone(&self.drivers),
+            options: None,
         }
     }
 }
@@ -163,6 +221,8 @@ pub struct Extraction {
     /// selection is reported when an output is requested, before any I/O.
     driver: Result<Arc<Registered>, Unselectable>,
     drivers: Arc<Drivers>,
+    /// Options for the selected driver, if the caller gave any.
+    options: Option<ExtractionOptions>,
 }
 
 /// Shows the request's shape, never the source's location or contents.
@@ -173,6 +233,10 @@ impl fmt::Debug for Extraction {
             .field("driver", &self.driver.as_ref().map(|driver| driver.name()))
             .field("format", &self.format)
             .field("input_size_limit", &self.input_size_limit)
+            .field(
+                "options",
+                &self.options.as_ref().map(ExtractionOptions::type_name),
+            )
             .finish()
     }
 }
@@ -211,13 +275,72 @@ impl Extraction {
         self
     }
 
+    /// Gives the selected driver typed options for this extraction only.
+    ///
+    /// `options` is the selected driver's [`Options`](crate::Driver::Options)
+    /// type, such as a struct its package exports. They are checked when an
+    /// output is requested, against whichever driver is selected by then,
+    /// before the source is read: options of another type, such as another
+    /// driver's, fail with
+    /// [`InvalidOptions`](PaperMuxError::InvalidOptions) and
+    /// [`Mismatched`](crate::OptionsProblem::Mismatched), and values the
+    /// driver rejects with
+    /// [`InvalidValue`](crate::OptionsProblem::InvalidValue). Options are
+    /// never ignored, and never passed to another driver.
+    ///
+    /// ```no_run
+    /// # use papermux_laravel::{PaperMux, PaperMuxError};
+    /// # #[derive(Default)] struct RowOptions { delimiter: Option<char> }
+    /// # async fn example(papermux: &PaperMux) -> Result<(), PaperMuxError> {
+    /// let markdown = papermux
+    ///     .file("storage/app/manifest.csv")
+    ///     .driver("csv-rows")
+    ///     .options(RowOptions { delimiter: Some(';') })
+    ///     .markdown()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Without options the driver gets its default options. Options belong
+    /// to this extraction alone; the service, concurrent extractions and
+    /// later extractions never see them. Calling this again replaces them.
+    /// Common settings, such as [`format`](Self::format) and
+    /// [`max_input_bytes`](Self::max_input_bytes), are separate and apply
+    /// whatever the options say.
+    pub fn options<O: Send + Sync + 'static>(mut self, options: O) -> Self {
+        self.options = Some(ExtractionOptions::new(options));
+        self
+    }
+
     /// Extracts the document as Markdown with the selected driver.
+    ///
+    /// Everything that can be known without the document is checked first,
+    /// in this order, so a rejected request reads nothing and runs no
+    /// parser:
+    ///
+    /// 1. the selected driver exists
+    ///    ([`UnknownDriver`](PaperMuxError::UnknownDriver),
+    ///    [`DriverUnavailable`](PaperMuxError::DriverUnavailable));
+    /// 2. the format resolves from its hint or the filename
+    ///    ([`UnsupportedFormat`](PaperMuxError::UnsupportedFormat),
+    ///    [`InvalidInput`](PaperMuxError::InvalidInput));
+    /// 3. the driver supports Markdown for that format
+    ///    ([`UnsupportedFormat`](PaperMuxError::UnsupportedFormat));
+    /// 4. the options are the driver's and it accepts them
+    ///    ([`InvalidOptions`](PaperMuxError::InvalidOptions)).
+    ///
+    /// Only then is the source read, within the input size limit, and checked
+    /// against the format, before the selected driver alone is called once.
+    /// PaperMux never retries, switches drivers or returns another output.
     pub async fn markdown(self) -> Result<String, PaperMuxError> {
         let driver = self.driver?;
-        let input = self
-            .source
-            .resolve(self.format, self.input_size_limit)
-            .await?;
-        driver.markdown(input).await
+        let format = self.source.format(self.format)?;
+        if !driver.supports(format, Capability::Markdown) {
+            return Err(PaperMuxError::UnsupportedFormat);
+        }
+        driver.check_options(self.options.as_ref(), format)?;
+        let input = self.source.read(format, self.input_size_limit).await?;
+        driver.markdown(input, self.options).await
     }
 }

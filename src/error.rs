@@ -39,8 +39,11 @@ pub enum PaperMuxError {
         limit: u64,
     },
 
-    /// The input format is not one the extraction supports, such as a file
-    /// whose extension names an unsupported format. Nothing is read.
+    /// The input format is not one the extraction supports: a file whose
+    /// extension names no [`InputFormat`](crate::InputFormat), or a format
+    /// the selected driver does not extract as Markdown, as
+    /// [`PaperMux::supports`](crate::PaperMux::supports) reports. Nothing is
+    /// read and no parser runs.
     #[error("The document format is not supported.")]
     #[status(415)]
     UnsupportedFormat,
@@ -52,6 +55,16 @@ pub enum PaperMuxError {
     InvalidInput {
         /// What is wrong with the input.
         reason: InvalidInputReason,
+    },
+
+    /// The extraction's driver options were rejected before the source was
+    /// read, so no parser ran. Only the problem is reported, never the
+    /// options' values.
+    #[error("The extraction options are invalid: {problem}.")]
+    #[status(422)]
+    InvalidOptions {
+        /// What is wrong with the options.
+        problem: OptionsProblem,
     },
 
     /// The engine read the document as its format and found it damaged,
@@ -167,6 +180,34 @@ impl fmt::Display for InvalidInputReason {
             Self::FormatHintMissing => "no format hint was supplied or inferred",
             Self::FormatMismatch => "the content does not match the format hint",
         })
+    }
+}
+
+/// Why an extraction's driver options were rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OptionsProblem {
+    /// The options are not the selected driver's
+    /// [`Options`](crate::Driver::Options) type, such as options meant for
+    /// another driver.
+    Mismatched,
+
+    /// The selected driver rejected an option's value, or the option does
+    /// not apply to the input format.
+    InvalidValue {
+        /// The option's name, as the driver documents it. Never its value.
+        option: &'static str,
+    },
+}
+
+impl fmt::Display for OptionsProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Mismatched => f.write_str("they are not the selected driver's options type"),
+            Self::InvalidValue { option } => {
+                write!(f, "the `{option}` option has an invalid value")
+            }
+        }
     }
 }
 

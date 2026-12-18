@@ -18,7 +18,13 @@ use papermux_laravel::{
 struct Stamp(&'static str);
 
 impl Driver for Stamp {
-    async fn markdown(&self, input: Input) -> Result<String, PaperMuxError> {
+    type Options = ();
+
+    fn supports(&self, _: InputFormat) -> bool {
+        true
+    }
+
+    async fn markdown(&self, input: Input, (): &()) -> Result<String, PaperMuxError> {
         Ok(format!(
             "{}: {}",
             self.0,
