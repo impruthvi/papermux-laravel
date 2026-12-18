@@ -14,6 +14,16 @@ use papermux_laravel::{
     RegistersDrivers,
 };
 
+/// PaperMux's documented defaults, pinned so ambient `PAPERMUX_*` variables
+/// cannot change what a test observes. Later `with_env` calls override them.
+const PAPERMUX_DEFAULTS: [(&str, &str); 5] = [
+    ("PAPERMUX_DRIVER", "anydoc"),
+    ("PAPERMUX_MAX_INPUT_BYTES", "26214400"),
+    ("PAPERMUX_TIMEOUT_SECONDS", "60"),
+    ("PAPERMUX_ANYDOC_SLOTS", "2"),
+    ("PAPERMUX_MAX_WAITING", "16"),
+];
+
 /// Prefixes the text it is given with its name.
 struct Stamp(&'static str);
 
@@ -105,6 +115,7 @@ impl ExtractRowsCommand {
 fn configure() -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs(PAPERMUX_DEFAULTS)
         .with_providers(|providers| {
             providers.add(PaperMuxServiceProvider);
         })
@@ -191,5 +202,42 @@ async fn every_entry_point_follows_a_switched_default_driver(app: Application) {
             ("job", "almanac: from,job".to_owned()),
             ("command", "almanac: from,command".to_owned()),
         ]
+    );
+}
+
+/// Runs an extraction on a plain Tokio task, which carries no application
+/// context, and fails the test if the extraction panics.
+async fn outside_the_application_context(
+    extraction: papermux_laravel::Extraction,
+) -> Result<String, PaperMuxError> {
+    tokio::spawn(extraction.markdown())
+        .await
+        .expect("an extraction outside the application context must not panic")
+}
+
+#[laravel::test(app = create)]
+async fn a_file_extracts_outside_the_application_context(app: Application) {
+    let papermux = app.resolve::<PaperMux>().await;
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/berth-manifest.csv"
+    );
+
+    let markdown = outside_the_application_context(papermux.file(path))
+        .await
+        .expect("a file needs no application context");
+
+    assert!(markdown.starts_with("ledger: "), "{markdown}");
+}
+
+#[laravel::test(app = create)]
+async fn a_disk_outside_the_application_context_is_unavailable(app: Application) {
+    let papermux = app.resolve::<PaperMux>().await;
+
+    let result = outside_the_application_context(papermux.disk("local", "manifest.csv")).await;
+
+    assert!(
+        matches!(result, Err(PaperMuxError::DiskUnavailable)),
+        "{result:?}"
     );
 }

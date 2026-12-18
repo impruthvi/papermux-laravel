@@ -41,7 +41,7 @@ impl Driver for AnyDoc {
         // PaperMux asks `supports` before reading, so this only fails for an
         // input built directly.
         let format = engine_format(resolved).ok_or(PaperMuxError::UnsupportedFormat)?;
-        laravel::task::spawn_blocking(move || {
+        crate::extraction::spawn_blocking(move || {
             input.check_deadline()?;
             let bytes = input.bytes();
             // Formats sharing a ZIP or OLE container are told apart by the

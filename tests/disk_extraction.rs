@@ -9,6 +9,16 @@ use papermux_laravel::{
     InputFormat, InvalidInputReason, PaperMux, PaperMuxError, PaperMuxServiceProvider,
 };
 
+/// PaperMux's documented defaults, pinned so ambient `PAPERMUX_*` variables
+/// cannot change what a test observes. Later `with_env` calls override them.
+const PAPERMUX_DEFAULTS: [(&str, &str); 5] = [
+    ("PAPERMUX_DRIVER", "anydoc"),
+    ("PAPERMUX_MAX_INPUT_BYTES", "26214400"),
+    ("PAPERMUX_TIMEOUT_SECONDS", "60"),
+    ("PAPERMUX_ANYDOC_SLOTS", "2"),
+    ("PAPERMUX_MAX_WAITING", "16"),
+];
+
 fn fixture(name: &str) -> String {
     format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
 }
@@ -23,6 +33,7 @@ fn fixture_bytes(name: &str) -> Vec<u8> {
 fn configure() -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs(PAPERMUX_DEFAULTS)
         .with_config(|config, _| {
             config
                 .filesystems

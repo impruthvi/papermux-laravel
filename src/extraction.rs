@@ -257,7 +257,9 @@ impl PaperMux {
     /// oversized object is rejected without being buffered in full. A disk
     /// that is not configured fails with
     /// [`DiskUnavailable`](PaperMuxError::DiskUnavailable): there is no
-    /// fallback to the default disk.
+    /// fallback to the default disk. Disks are resolved from the
+    /// [application context](crate#application-context), so an extraction
+    /// outside it fails the same way.
     ///
     /// The format hint is inferred from the key's extension. Use
     /// [`format`](Extraction::format) for objects stored under opaque keys.
@@ -462,7 +464,9 @@ impl Extraction {
     /// 3. the driver supports Markdown for that format
     ///    ([`UnsupportedFormat`](PaperMuxError::UnsupportedFormat));
     /// 4. the options are the driver's and it accepts them
-    ///    ([`InvalidOptions`](PaperMuxError::InvalidOptions)).
+    ///    ([`InvalidOptions`](PaperMuxError::InvalidOptions));
+    /// 5. in-memory bytes fit the input size limit
+    ///    ([`InputTooLarge`](PaperMuxError::InputTooLarge)).
     ///
     /// Then the request takes one of the driver's extraction slots, waiting
     /// behind earlier requests if they are all busy, or fails at once with
@@ -503,6 +507,8 @@ impl Extraction {
         let validation = driver.check_options(self.options.as_ref(), format);
         deadline.check()?;
         validation?;
+        // Known without reading, so oversized bytes never take a place in line.
+        self.source.check_known_size(self.input_size_limit)?;
 
         // Admission happens in the same poll as the checks above and the
         // first poll of the wait below, so arrival order is waiting order.
@@ -539,7 +545,8 @@ impl Extraction {
 
 /// Spawns an extraction's work as its own task, in the caller's application
 /// context when there is one, so storage disks and blocking reads resolve as
-/// they would for the caller.
+/// they would for the caller. Without one, the work runs without a context;
+/// see [`spawn_blocking`].
 fn spawn<F>(work: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
@@ -548,6 +555,24 @@ where
     match laravel::context::Context::current() {
         Some(_) => laravel::task::spawn(work),
         None => tokio::spawn(work),
+    }
+}
+
+/// Runs synchronous work on Tokio's blocking pool, in the caller's
+/// application context when there is one.
+///
+/// Laravel's own `spawn_blocking` panics without a context. Reading a file,
+/// an upload or bytes and running the built-in parser need nothing from the
+/// application, so outside a context they run on Tokio's pool directly.
+/// Storage disks do need the context and are rejected before this point.
+pub(crate) fn spawn_blocking<F, T>(work: F) -> tokio::task::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    match laravel::context::Context::current() {
+        Some(_) => laravel::task::spawn_blocking(work),
+        None => tokio::task::spawn_blocking(work),
     }
 }
 

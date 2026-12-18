@@ -27,6 +27,16 @@ use papermux_laravel::{
 };
 use tokio::sync::watch;
 
+/// PaperMux's documented defaults, pinned so ambient `PAPERMUX_*` variables
+/// cannot change what a test observes. Later `with_env` calls override them.
+const PAPERMUX_DEFAULTS: [(&str, &str); 5] = [
+    ("PAPERMUX_DRIVER", "anydoc"),
+    ("PAPERMUX_MAX_INPUT_BYTES", "26214400"),
+    ("PAPERMUX_TIMEOUT_SECONDS", "60"),
+    ("PAPERMUX_ANYDOC_SLOTS", "2"),
+    ("PAPERMUX_MAX_WAITING", "16"),
+];
+
 /// How long a watchdog waits before declaring a hang.
 const WATCHDOG: Duration = Duration::from_secs(30);
 
@@ -163,6 +173,7 @@ fn configure() -> ApplicationBuilder {
     let control = Control::default();
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs(PAPERMUX_DEFAULTS)
         .with_env("PAPERMUX_DRIVER", "gate")
         .with_providers(|providers| {
             providers.add(PaperMuxServiceProvider);
@@ -312,6 +323,57 @@ async fn a_request_with_no_slot_or_room_to_wait_is_overloaded_at_once(app: Appli
         ["hold-1"],
         "the rejected request never ran"
     );
+}
+
+/// An in-memory document of 1000 bytes, far over a 10-byte limit.
+fn oversized(papermux: &PaperMux) -> impl Future<Output = Result<String, PaperMuxError>> + use<> {
+    papermux
+        .bytes(vec![b'x'; 1000], InputFormat::Csv)
+        .max_input_bytes(10)
+        .markdown()
+}
+
+#[laravel::test(app = no_waiting)]
+async fn oversized_bytes_are_too_large_even_when_no_slot_is_free(app: Application) {
+    let (papermux, control) = service(&app).await;
+    let held = pending(csv(&papermux, "hold-1")).await;
+    control.started("hold-1").await;
+
+    let rejected = immediate(oversized(&papermux)).await;
+
+    assert!(
+        matches!(rejected, Err(PaperMuxError::InputTooLarge { limit: 10 })),
+        "{rejected:?}"
+    );
+    control.release("hold-1");
+    assert_eq!(watchdog(held).await.expect("extracts"), "done:hold-1");
+    assert_eq!(
+        control.starts(),
+        ["hold-1"],
+        "the oversized request never ran"
+    );
+}
+
+#[laravel::test(app = one_waiting)]
+async fn oversized_bytes_never_take_a_place_in_line(app: Application) {
+    let (papermux, control) = service(&app).await;
+    let held = pending(csv(&papermux, "hold-1")).await;
+    control.started("hold-1").await;
+
+    let rejected = immediate(oversized(&papermux)).await;
+    // The one place in line is still free for a request that fits.
+    let waiter = pending(csv(&papermux, "waiter")).await;
+    let overflow = immediate(csv(&papermux, "overflow")).await;
+
+    assert!(
+        matches!(rejected, Err(PaperMuxError::InputTooLarge { limit: 10 })),
+        "{rejected:?}"
+    );
+    assert!(is_overloaded(&overflow), "{overflow:?}");
+    control.release("hold-1");
+    assert_eq!(watchdog(held).await.expect("extracts"), "done:hold-1");
+    assert_eq!(watchdog(waiter).await.expect("extracts"), "done:waiter");
+    assert_eq!(control.starts(), ["hold-1", "waiter"]);
 }
 
 // Capacity

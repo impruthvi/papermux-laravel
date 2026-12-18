@@ -74,6 +74,19 @@ impl Source {
         Ok(Input::new(bytes, format))
     }
 
+    /// Rejects a source already known to exceed `limit`, without any I/O.
+    ///
+    /// Only in-memory bytes have a size before they are read; every other
+    /// source is checked as it is read.
+    pub(crate) fn check_known_size(&self, limit: u64) -> Result<(), PaperMuxError> {
+        match self {
+            Self::Bytes(bytes) if exceeds(bytes.len(), limit) => {
+                Err(PaperMuxError::InputTooLarge { limit })
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Resolves the format hint without touching the source.
     ///
     /// An explicit hint takes precedence, so a filename is consulted only
@@ -131,6 +144,11 @@ async fn read_object(
     limit: u64,
     deadline: Deadline,
 ) -> Result<Vec<u8>, PaperMuxError> {
+    // Disks belong to the application: outside its context there is none to
+    // resolve, and Laravel's registry would panic.
+    if laravel::context::Context::current().is_none() {
+        return Err(PaperMuxError::DiskUnavailable);
+    }
     // Resolve the disk off the async worker. Its registry is synchronous,
     // and a saturated blocking executor must not leave a deferred open
     // in Laravel's hands before we can check expiry.
@@ -195,7 +213,7 @@ async fn read_blocking<T: Send + 'static>(
     deadline: Deadline,
     read: impl FnOnce() -> Result<T, PaperMuxError> + Send + 'static,
 ) -> Result<T, PaperMuxError> {
-    laravel::task::spawn_blocking(move || {
+    crate::extraction::spawn_blocking(move || {
         deadline.check()?;
         read()
     })

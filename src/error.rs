@@ -26,7 +26,9 @@ pub enum PaperMuxError {
     },
 
     /// The named storage disk is not configured, or its configuration is
-    /// invalid, such as an S3 disk in a build without Laravel's `s3` feature.
+    /// invalid, such as an S3 disk in a build without Laravel's `s3` feature,
+    /// or the extraction runs outside the [application
+    /// context](crate#application-context), where no disk can be resolved.
     /// PaperMux never falls back to another disk.
     #[error("The storage disk is not available.")]
     DiskUnavailable,

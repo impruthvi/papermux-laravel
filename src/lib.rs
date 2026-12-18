@@ -78,6 +78,17 @@
 //! otherwise, which a request may lower but not raise. The limit does not
 //! bound decompression or parser memory.
 //!
+//! # Application context
+//!
+//! Extract inside the application's context. Handlers, jobs and commands run
+//! in it, and [`laravel::task::spawn`] carries it into a task. A service
+//! moved onto a task without it, such as one started with `tokio::spawn`,
+//! still extracts files, uploads and bytes with the built-in driver, but a
+//! [storage disk](#storage-disks) cannot be resolved there and fails with
+//! [`PaperMuxError::DiskUnavailable`]. A custom driver that calls Laravel
+//! helpers needing the context, such as [`laravel::task::spawn_blocking`],
+//! fails there with [`PaperMuxError::ParserPanicked`].
+//!
 //! # Configuration
 //!
 //! The provider discovers the [`PaperMuxConfig`] section from the
@@ -351,7 +362,8 @@
 //! as soon as it passes the limit, so missing or understated metadata cannot
 //! bypass it. An undefined or misconfigured disk fails with
 //! [`PaperMuxError::DiskUnavailable`] and never falls back to the default
-//! disk.
+//! disk, as does any disk outside the [application
+//! context](#application-context).
 //!
 //! # Supported formats
 //!

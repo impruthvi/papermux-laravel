@@ -17,6 +17,16 @@ use papermux_laravel::{
 };
 use tokio::sync::watch;
 
+/// PaperMux's documented defaults, pinned so ambient `PAPERMUX_*` variables
+/// cannot change what a test observes. Later `with_env` calls override them.
+const PAPERMUX_DEFAULTS: [(&str, &str); 5] = [
+    ("PAPERMUX_DRIVER", "anydoc"),
+    ("PAPERMUX_MAX_INPUT_BYTES", "26214400"),
+    ("PAPERMUX_TIMEOUT_SECONDS", "60"),
+    ("PAPERMUX_ANYDOC_SLOTS", "2"),
+    ("PAPERMUX_MAX_WAITING", "16"),
+];
+
 /// What a driver was handed for one extraction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Call {
@@ -81,6 +91,7 @@ fn configure(calls: &Calls) -> ApplicationBuilder {
     let calls = calls.clone();
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs(PAPERMUX_DEFAULTS)
         .with_env("PAPERMUX_DRIVER", "ledger")
         .with_providers(|providers| {
             providers.add(PaperMuxServiceProvider);
@@ -415,6 +426,7 @@ async fn applications_do_not_share_drivers_or_configuration() {
         let calls = calls.clone();
         Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_envs(PAPERMUX_DEFAULTS)
             .with_providers(|providers| {
                 providers.add(PaperMuxServiceProvider);
             })
@@ -635,6 +647,7 @@ async fn overlapping_extractions_keep_their_own_driver_selection() {
         let arrived = arrived.clone();
         Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_envs(PAPERMUX_DEFAULTS)
             .with_env("PAPERMUX_DRIVER", "harbor")
             .with_providers(|providers| {
                 providers.add(PaperMuxServiceProvider);

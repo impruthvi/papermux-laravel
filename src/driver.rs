@@ -113,7 +113,9 @@ const MAX_NAME_LEN: usize = 64;
 /// than a few microseconds onto a blocking thread with
 /// [`laravel::task::spawn_blocking`]. Move the input into the closure and
 /// call [`Input::check_deadline`] there before parsing, since the closure
-/// may have waited for a blocking thread.
+/// may have waited for a blocking thread. Laravel's helper needs the
+/// [application context](crate#application-context); a driver meant for
+/// extractions outside it can use Tokio's `spawn_blocking` instead.
 ///
 /// Each call holds one of the driver's extraction slots, one at a time
 /// unless the application configures more, until its future completes,
