@@ -6,6 +6,64 @@ One API for extracting Markdown from documents in [Laravel Rust](https://laravel
 
 > Early development. Requires Rust 1.99 and Laravel Rust 0.4.
 
+## Compatibility
+
+These are supported targets. Check the [CI runs](https://github.com/impruthvi/papermux-laravel/actions/workflows/ci.yml) for passing jobs on a specific revision. Each job summary records the actual compiler and framework versions.
+
+| Operating system | Rust | Laravel Rust | Cargo features |
+| --- | --- | --- | --- |
+| Linux and macOS | 1.99.0 (minimum) and current stable | 0.4.0 from the committed lockfile | Default and no defaults |
+| Linux | Current stable | Latest resolvable 0.4.x | Default and no defaults |
+| Linux | Current stable | 0.4.0 | Explicit `anydoc` alone and all features |
+
+The only shipped feature, `anydoc`, enables the optional AnyDoc Rust dependency by default. With `default-features = false`, custom drivers and fakes work without AnyDoc. Neither mode requires a separately installed parser, PDFium or OCR software.
+
+During beta, PaperMux supports one Laravel Rust minor at a time, currently 0.4 with framework defaults disabled. CI updates only Laravel Rust and any required dependencies in a disposable checkout. The latest compatible patch can be the baseline itself. Adopting an incompatible framework minor that requires integration changes means a new PaperMux minor release. We do not maintain parallel framework compatibility branches.
+
+<details>
+<summary>Reproduce CI locally</summary>
+
+Use Bash and jq with Rust 1.99.0 or stable. Run the following from the repository root with each toolchain selected (for example, `export RUSTUP_TOOLCHAIN=1.99.0`). Use a fresh shell per run.
+
+```bash
+cargo fetch --locked
+export CARGO_NET_OFFLINE=true CARGO_PROFILE_DEV_DEBUG=0
+bash .github/check-compatibility.sh baseline
+cargo build --locked
+cargo test --locked
+cargo check --no-default-features --locked
+cargo build --no-default-features --locked
+cargo test --no-default-features --locked
+cargo run --no-default-features --example custom_driver --locked
+```
+
+Cargo offline mode prevents dependency downloads. Tests use local fixtures, controlled sources and Laravel test applications. Cargo does not block network access by test code.
+
+On Linux stable, also run these checks in the same shell with rustfmt and Clippy installed.
+
+```bash
+cargo build --no-default-features --features anydoc --locked
+cargo test --no-default-features --features anydoc --locked
+cargo build --all-features --locked
+cargo test --all-features --locked
+cargo fmt --all --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo clippy --all-targets --no-default-features --locked -- -D warnings
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo doc --no-deps --all-features --locked
+```
+
+For the patch job, use a fresh shell on stable and a temporary copy of the committed revision. Repeat the first block there with `latest-0.4` in place of `baseline`.
+
+```bash
+copy=$(mktemp -d)
+git archive HEAD | tar -x -C "$copy"
+cd "$copy"
+cargo update -p laravel-rust
+```
+
+</details>
+
 ## Usage
 
 Register the service provider:

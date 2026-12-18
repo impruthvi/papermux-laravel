@@ -4,35 +4,92 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   test:
-    name: Linux (Rust 1.99, default features)
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }} / Rust ${{ matrix.rust }} / Laravel ${{ matrix.framework }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        rust: ["1.99.0", stable]
+        framework: [baseline]
+        include:
+          - os: ubuntu-latest
+            rust: stable
+            framework: baseline
+            quality: true
+          - os: ubuntu-latest
+            rust: stable
+            framework: latest-0.4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.99"
-          components: rustfmt, clippy
+          toolchain: ${{ matrix.rust }}
+          components: ${{ matrix.quality && 'rustfmt, clippy' || '' }}
+
+      # Only this disposable checkout departs from the committed lockfile.
+      - name: Resolve the latest compatible Laravel patch
+        if: matrix.framework == 'latest-0.4'
+        run: cargo update -p laravel-rust
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.framework }}
 
-      - name: Check formatting
-        run: cargo fmt --all --check
+      - name: Prepare dependencies
+        run: |
+          cargo fetch --locked
+          echo 'CARGO_NET_OFFLINE=true' >> "$GITHUB_ENV"
 
-      - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Verify framework and feature graphs
+        shell: bash
+        run: bash .github/check-compatibility.sh ${{ matrix.framework }} | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Build
-        run: cargo build --locked
+      - name: Default features
+        run: |
+          cargo build --locked
+          cargo test --locked
 
-      - name: Test
-        run: cargo test --locked
+      - name: Custom drivers and fakes
+        run: |
+          cargo check --no-default-features --locked
+          cargo build --no-default-features --locked
+          cargo test --no-default-features --locked
+          cargo run --no-default-features --example custom_driver --locked
+
+      # Exercise equivalent selections just once, reusing the compiled dependencies.
+      - name: Individual features and all combinations
+        if: matrix.quality
+        run: |
+          cargo build --no-default-features --features anydoc --locked
+          cargo test --no-default-features --features anydoc --locked
+          cargo build --all-features --locked
+          cargo test --all-features --locked
+
+      - name: Formatting, Clippy and documentation
+        if: matrix.quality
+        run: |
+          cargo fmt --all --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --all-targets --no-default-features --locked -- -D warnings
+          cargo clippy --all-targets --all-features --locked -- -D warnings
+          cargo doc --no-deps --all-features --locked
