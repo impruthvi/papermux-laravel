@@ -87,6 +87,7 @@
 //! |---|---|---|
 //! | `PAPERMUX_DRIVER` | `anydoc` | The default driver, used by extractions that name none |
 //! | `PAPERMUX_MAX_INPUT_BYTES` | 26214400 (25 MiB) | The application's input size limit |
+//! | `PAPERMUX_TIMEOUT_SECONDS` | 60 | Total seconds per [extraction](#deadlines) |
 //! | `PAPERMUX_ANYDOC_SLOTS` | 2 | AnyDoc extractions running at once; see [Capacity](#capacity) |
 //! | `PAPERMUX_MAX_WAITING` | 16 | Requests waiting per driver before [`PaperMuxError::Overloaded`] |
 //!
@@ -97,7 +98,9 @@
 //! use papermux_laravel::PaperMuxConfig;
 //!
 //! Application::configure().with_config(|config, _| {
-//!     config.section_mut::<PaperMuxConfig>().max_input_bytes = 10 * 1024 * 1024;
+//!     let papermux = config.section_mut::<PaperMuxConfig>();
+//!     papermux.max_input_bytes = 10 * 1024 * 1024;
+//!     papermux.timeout_seconds = 30;
 //! });
 //! ```
 //!
@@ -419,6 +422,24 @@
 //! # }
 //! ```
 //!
+//! # Deadlines
+//!
+//! The first poll of [`Extraction::markdown`] starts one monotonic deadline.
+//! Building a request costs no time against it. Admission, waiting for a
+//! slot, source reads, validation, parsing and result delivery share 60
+//! seconds by default. Set [`PaperMuxConfig::timeout_seconds`] or
+//! `PAPERMUX_TIMEOUT_SECONDS` to a positive whole number of seconds.
+//! Invalid or unrepresentable settings fail at boot.
+//!
+//! [`PaperMuxError::Timeout`] (HTTP 504) ends the caller's wait. A full
+//! queue returns [`PaperMuxError::Overloaded`] (HTTP 503) immediately.
+//! An expired waiter leaves the queue without reading its source. A read
+//! or parser already running may keep consuming CPU, memory and its slot
+//! until it finishes or unwinds. PaperMux discards late results and never
+//! retries automatically because a retry could overlap the original work.
+//! An in-process timeout cannot guarantee cancellation. Hard termination
+//! would require process isolation.
+//!
 //! # Capacity
 //!
 //! Extraction is CPU- and memory-heavy, so each driver has a fixed number of
@@ -466,14 +487,12 @@
 //! # async fn example(papermux: &PaperMux) -> laravel::Result<String> {
 //! match papermux.file("storage/app/report.pdf").markdown().await {
 //!     Ok(markdown) => Ok(markdown),
+//!     Err(PaperMuxError::Timeout) => Ok("Extraction timed out. Check the document before resubmitting.".to_owned()),
 //!     Err(PaperMuxError::Overloaded) => Ok("Busy, try again in a minute.".to_owned()),
 //!     Err(error) => Err(error.into()),
 //! }
 //! # }
 //! ```
-//!
-//! Returned with `?`, it responds with a `503`. Overload never means the
-//! extraction ran out of time: the request did not wait at all.
 //!
 //! A waiting request that is dropped, for example because its client
 //! disconnected, leaves the line at once without ever starting, and the

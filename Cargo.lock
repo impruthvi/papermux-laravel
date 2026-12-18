@@ -2470,6 +2470,7 @@ version = "0.1.0"
 dependencies = [
  "anydoc",
  "laravel-rust",
+ "rustix",
  "thiserror",
  "tokio",
 ]

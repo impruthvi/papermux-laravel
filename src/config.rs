@@ -21,7 +21,7 @@ use crate::PaperMux;
 ///
 /// The completed configuration is checked when the application boots, after
 /// every driver is registered. An unknown or unavailable default driver, a
-/// zero input size limit, zero extraction slots, or slots for a name that is
+/// zero input size limit, an invalid timeout, zero slots, or slots for a name that is
 /// not a registered custom driver stop the application from starting with
 /// [`PaperMuxError::InvalidConfiguration`](crate::PaperMuxError::InvalidConfiguration).
 /// PaperMux never substitutes another driver.
@@ -38,6 +38,10 @@ pub struct PaperMuxConfig {
     /// lower it but never raise it. It must be at least 1.
     #[env("PAPERMUX_MAX_INPUT_BYTES", default = PaperMux::DEFAULT_INPUT_SIZE_LIMIT)]
     pub max_input_bytes: u64,
+
+    /// Total seconds per extraction (`PAPERMUX_TIMEOUT_SECONDS`, 60 by default).
+    #[env(with = timeout_seconds, default = PaperMux::DEFAULT_TIMEOUT_SECONDS)]
+    pub timeout_seconds: u64,
 
     /// Extraction slots for the built-in `anydoc` driver: how many AnyDoc
     /// extractions run at once in this process (`PAPERMUX_ANYDOC_SLOTS`, 2
@@ -77,4 +81,11 @@ impl PaperMuxConfig {
             .copied()
             .unwrap_or(PaperMux::DEFAULT_DRIVER_SLOTS)
     }
+}
+
+// Laravel includes malformed numeric values in its diagnostics. Read text
+// and let boot validation reject malformed values with a fixed message.
+fn timeout_seconds(env: &laravel::config::Env) -> Option<u64> {
+    env.get::<String>("PAPERMUX_TIMEOUT_SECONDS")
+        .map(|value| value.parse().unwrap_or(0))
 }

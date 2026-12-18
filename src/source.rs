@@ -6,6 +6,7 @@ use laravel::http::UploadedFile;
 use laravel::storage::Bytes;
 use laravel::stream::{Stream, StreamExt};
 
+use crate::extraction::Deadline;
 use crate::{Input, InputFormat, InvalidInputReason, PaperMuxError};
 
 /// Where an extraction's document comes from.
@@ -45,21 +46,26 @@ impl Source {
         self,
         format: InputFormat,
         limit: u64,
+        deadline: Deadline,
     ) -> Result<Input, PaperMuxError> {
+        deadline.check()?;
         let bytes = match self {
             Self::Bytes(bytes) if exceeds(bytes.len(), limit) => {
                 return Err(PaperMuxError::InputTooLarge { limit });
             }
             Self::Bytes(bytes) => bytes,
-            Self::File(path) => read_blocking(move || read(&path, limit)).await?,
+            Self::File(path) => read_blocking(deadline, move || read(&path, limit)).await?,
             // The handle moves into the read, so the temporary file outlives
             // it even if the caller has dropped every other handle.
             Self::Upload(file) => {
-                read_blocking(move || read(file.path(), limit).map_err(PaperMuxError::for_upload))
-                    .await?
+                read_blocking(deadline, move || {
+                    read(file.path(), limit).map_err(PaperMuxError::for_upload)
+                })
+                .await?
             }
-            Self::Disk { disk, key } => read_object(&disk, &key, limit).await?,
+            Self::Disk { disk, key } => read_object(disk, &key, limit, deadline).await?,
         };
+        deadline.check()?;
         if format.contradicted_by(&bytes) {
             return Err(PaperMuxError::InvalidInput {
                 reason: InvalidInputReason::FormatMismatch,
@@ -119,13 +125,26 @@ fn read(path: &Path, limit: u64) -> Result<Vec<u8>, PaperMuxError> {
 
 /// Reads an object from a named disk, rejecting it as soon as it is known to
 /// exceed `limit`.
-async fn read_object(disk: &str, key: &str, limit: u64) -> Result<Vec<u8>, PaperMuxError> {
-    let disk = laravel::storage::disk(disk).map_err(|_| PaperMuxError::DiskUnavailable)?;
+async fn read_object(
+    disk: String,
+    key: &str,
+    limit: u64,
+    deadline: Deadline,
+) -> Result<Vec<u8>, PaperMuxError> {
+    // Resolve the disk off the async worker. Its registry is synchronous,
+    // and a saturated blocking executor must not leave a deferred open
+    // in Laravel's hands before we can check expiry.
+    let disk = read_blocking(deadline, move || {
+        laravel::storage::disk(&disk).map_err(|_| PaperMuxError::DiskUnavailable)
+    })
+    .await?;
+    deadline.check()?;
     let object = disk
         .read_stream(key)
         .await
         .map_err(PaperMuxError::from_storage)?;
-    collect_bounded(Some(object.metadata.size), object.stream, limit).await
+    deadline.check()?;
+    collect_bounded(deadline, Some(object.metadata.size), object.stream, limit).await
 }
 
 /// Collects a stream of chunks, rejecting it as soon as it is known to exceed
@@ -137,6 +156,7 @@ async fn read_object(disk: &str, key: &str, limit: u64) -> Result<Vec<u8>, Paper
 /// `limit` bytes, and the stream is dropped, ending the read, as soon as it
 /// overflows. A stream that fails partway yields no bytes at all.
 async fn collect_bounded(
+    deadline: Deadline,
     reported: Option<u64>,
     mut stream: impl Stream<Item = laravel::Result<Bytes>> + Unpin,
     limit: u64,
@@ -146,7 +166,12 @@ async fn collect_bounded(
     }
     let capacity = reported.unwrap_or(0);
     let mut bytes = Vec::with_capacity(usize::try_from(capacity).unwrap_or(0));
-    while let Some(chunk) = stream.next().await {
+    loop {
+        deadline.check()?;
+        let Some(chunk) = stream.next().await else {
+            break;
+        };
+        deadline.check()?;
         let chunk = chunk.map_err(PaperMuxError::from_stream)?;
         let len = bytes.len().saturating_add(chunk.len());
         if exceeds(len, limit) {
@@ -166,12 +191,16 @@ async fn collect_bounded(
 }
 
 /// Runs a blocking read off the async worker threads.
-async fn read_blocking(
-    read: impl FnOnce() -> Result<Vec<u8>, PaperMuxError> + Send + 'static,
-) -> Result<Vec<u8>, PaperMuxError> {
-    laravel::task::spawn_blocking(read)
-        .await
-        .map_err(|_| PaperMuxError::ExtractionFailed)?
+async fn read_blocking<T: Send + 'static>(
+    deadline: Deadline,
+    read: impl FnOnce() -> Result<T, PaperMuxError> + Send + 'static,
+) -> Result<T, PaperMuxError> {
+    laravel::task::spawn_blocking(move || {
+        deadline.check()?;
+        read()
+    })
+    .await
+    .map_err(|_| PaperMuxError::ExtractionFailed)?
 }
 
 fn exceeds(len: usize, limit: u64) -> bool {
@@ -187,8 +216,12 @@ mod tests {
     use laravel::storage::Bytes;
     use laravel::stream::{Stream, StreamExt, iter, once};
 
-    use super::collect_bounded;
+    use super::{Deadline, collect_bounded};
     use crate::PaperMuxError;
+
+    fn deadline() -> Deadline {
+        Deadline::start(std::time::Duration::from_secs(60)).unwrap()
+    }
 
     /// Runs a future made only of ready streams to completion.
     fn ready<T>(future: impl Future<Output = T>) -> T {
@@ -217,9 +250,25 @@ mod tests {
         matches!(result, Err(PaperMuxError::InputTooLarge { limit }) if *limit == expected)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_late_storage_chunk_ends_the_read_before_the_next_chunk() {
+        let late = once(async {
+            tokio::time::advance(std::time::Duration::from_secs(61)).await;
+            Ok(Bytes::from_static(b"late"))
+        });
+        let stream = Box::pin(late.chain(then_untouched(&[])));
+        let result = collect_bounded(deadline(), None, stream, 10).await;
+        assert!(matches!(result, Err(PaperMuxError::Timeout)));
+    }
+
     #[test]
     fn a_reported_size_over_the_limit_is_rejected_before_reading() {
-        let result = ready(collect_bounded(Some(11), then_untouched(&[]), 10));
+        let result = ready(collect_bounded(
+            deadline(),
+            Some(11),
+            then_untouched(&[]),
+            10,
+        ));
 
         assert!(is_too_large(&result, 10), "{result:?}");
     }
@@ -227,8 +276,13 @@ mod tests {
     #[test]
     fn an_exact_limit_stream_is_accepted_whatever_its_reported_size() {
         for reported in [Some(10), Some(0), Some(3), None] {
-            let bytes = ready(collect_bounded(reported, iter(chunks(&[4, 4, 2])), 10))
-                .unwrap_or_else(|error| panic!("{reported:?}: {error:?}"));
+            let bytes = ready(collect_bounded(
+                deadline(),
+                reported,
+                iter(chunks(&[4, 4, 2])),
+                10,
+            ))
+            .unwrap_or_else(|error| panic!("{reported:?}: {error:?}"));
 
             assert_eq!(bytes, vec![7; 10], "{reported:?}");
         }
@@ -237,7 +291,12 @@ mod tests {
     #[test]
     fn an_understated_or_missing_size_still_stops_at_the_first_byte_over() {
         for reported in [Some(0), Some(10), None] {
-            let result = ready(collect_bounded(reported, then_untouched(&[4, 4, 3]), 10));
+            let result = ready(collect_bounded(
+                deadline(),
+                reported,
+                then_untouched(&[4, 4, 3]),
+                10,
+            ));
 
             assert!(is_too_large(&result, 10), "{reported:?}: {result:?}");
         }
@@ -246,8 +305,13 @@ mod tests {
     #[test]
     fn an_overstated_size_reserves_no_more_than_the_limit() {
         // A reported size within the limit is only a capacity hint.
-        let bytes =
-            ready(collect_bounded(Some(10), iter(chunks(&[2])), 10)).expect("within the limit");
+        let bytes = ready(collect_bounded(
+            deadline(),
+            Some(10),
+            iter(chunks(&[2])),
+            10,
+        ))
+        .expect("within the limit");
 
         assert_eq!(bytes.len(), 2);
         assert!(bytes.capacity() <= 10, "{}", bytes.capacity());
@@ -255,8 +319,13 @@ mod tests {
 
     #[test]
     fn growth_without_a_reported_size_never_reserves_past_the_limit() {
-        let bytes =
-            ready(collect_bounded(None, iter(chunks(&[1; 1000])), 1000)).expect("at the limit");
+        let bytes = ready(collect_bounded(
+            deadline(),
+            None,
+            iter(chunks(&[1; 1000])),
+            1000,
+        ))
+        .expect("at the limit");
 
         assert_eq!(bytes.len(), 1000);
         assert!(bytes.capacity() <= 1000, "{}", bytes.capacity());
@@ -270,7 +339,8 @@ mod tests {
         )));
         let stream = iter(chunks(&[4]).into_iter().chain([failure]));
 
-        let error = ready(collect_bounded(None, stream, 10)).expect_err("the read failed");
+        let error =
+            ready(collect_bounded(deadline(), None, stream, 10)).expect_err("the read failed");
 
         assert!(
             matches!(
@@ -292,7 +362,8 @@ mod tests {
     fn a_failure_without_an_io_cause_is_still_unreadable() {
         let failure: laravel::Result<Bytes> = Err(laravel::Error::msg("bucket `secret` refused"));
 
-        let error = ready(collect_bounded(None, iter([failure]), 10)).expect_err("the read failed");
+        let error = ready(collect_bounded(deadline(), None, iter([failure]), 10))
+            .expect_err("the read failed");
 
         assert!(
             matches!(

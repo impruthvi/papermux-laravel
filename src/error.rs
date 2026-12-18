@@ -126,6 +126,11 @@ pub enum PaperMuxError {
     #[status(503)]
     Overloaded,
 
+    /// The caller stopped waiting. Active work may still hold its slot.
+    #[error("The PaperMux extraction deadline expired.")]
+    #[status(504)]
+    Timeout,
+
     /// The driver panicked while extracting the document, and the panic
     /// unwound. The panic's payload is discarded unread, so neither this
     /// error nor anything PaperMux reports about it shows the payload. It
@@ -274,6 +279,9 @@ pub enum ConfigurationProblem {
     /// The application's input size limit is zero.
     InvalidInputSizeLimit,
 
+    /// The extraction timeout is zero or cannot be represented.
+    InvalidTimeout,
+
     /// A driver is configured with zero extraction slots, so it could never
     /// extract anything.
     InvalidSlots {
@@ -316,6 +324,7 @@ impl fmt::Display for ConfigurationProblem {
                 "the default driver `{name}` (PAPERMUX_DRIVER) is not compiled in; enable its \
                  Cargo feature or configure a registered driver"
             ),
+            Self::InvalidTimeout => f.write_str("the extraction timeout (PAPERMUX_TIMEOUT_SECONDS) must be a positive, representable number of seconds"),
             Self::InvalidInputSizeLimit => f.write_str(
                 "the input size limit (PAPERMUX_MAX_INPUT_BYTES) must be at least 1 byte",
             ),

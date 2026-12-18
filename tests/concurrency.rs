@@ -40,6 +40,7 @@ struct State {
     wake: Condvar,
     /// Documents whose parsers have started, in the order they started.
     started: watch::Sender<Vec<String>>,
+    submitted: tokio::sync::Notify,
     active: AtomicUsize,
     peak: AtomicUsize,
 }
@@ -50,6 +51,7 @@ impl Default for Control {
             released: Mutex::new(HashSet::new()),
             wake: Condvar::new(),
             started: watch::Sender::new(Vec::new()),
+            submitted: tokio::sync::Notify::new(),
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
         }))
@@ -66,6 +68,10 @@ impl Drop for Active<'_> {
 }
 
 impl Control {
+    fn submission(&self) -> &tokio::sync::Notify {
+        &self.0.submitted
+    }
+
     /// Lets the parser for `document` finish.
     fn release(&self, document: &str) {
         let mut released = self.0.released.lock().expect("not poisoned");
@@ -110,10 +116,11 @@ impl Control {
                 .expect("not poisoned");
             assert!(!wait.timed_out(), "{document} was never released");
         }
-        if document.starts_with("fail") {
+        let outcome = document.strip_prefix("hold-").unwrap_or(document);
+        if outcome.starts_with("fail") {
             return Err(PaperMuxError::InvalidDocument);
         }
-        if document.starts_with("panic") {
+        if outcome.starts_with("panic") {
             panic!("engine crashed on {document}");
         }
         Ok(format!("done:{document}"))
@@ -134,8 +141,15 @@ impl Driver for Gate {
     async fn markdown(&self, input: Input, (): &()) -> Result<String, PaperMuxError> {
         let control = self.0.clone();
         let document = String::from_utf8_lossy(input.bytes()).into_owned();
-        laravel::task::spawn_blocking(move || control.parse(&document))
-            .await
+        let queued = document == "queued";
+        let work = laravel::task::spawn_blocking(move || {
+            input.check_deadline()?;
+            control.parse(&document)
+        });
+        if queued {
+            self.0.submission().notify_one();
+        }
+        work.await
             .unwrap_or_else(|error| match error.try_into_panic() {
                 Ok(payload) => std::panic::resume_unwind(payload),
                 Err(_) => Err(PaperMuxError::ExtractionFailed),
@@ -163,6 +177,12 @@ fn configure() -> ApplicationBuilder {
             routing.web(|route| {
                 route.get("/extract", extract);
                 route.get("/ping", ping);
+                route.get(
+                    "/slow",
+                    async |papermux: Inject<PaperMux>| -> laravel::Result<String> {
+                        Ok(csv(&papermux, "hold-http").await?)
+                    },
+                );
             });
         })
 }
@@ -773,4 +793,289 @@ async fn anydoc_runs_two_extractions_at_once_with_sixteen_waiting_by_default(app
         let markdown = watchdog(extraction).await.expect("extracts");
         assert!(markdown.contains(&format!("{n}")), "{markdown}");
     }
+}
+
+#[test]
+fn the_default_extraction_timeout_is_sixty_seconds() {
+    assert_eq!(PaperMuxConfig::default().timeout_seconds, 60);
+}
+
+#[laravel::test]
+async fn invalid_timeouts_stop_boot_without_echoing_the_setting() {
+    for value in ["0", "18446744073709551615", "-1", "secret-marker"] {
+        let (problem, message) =
+            boot_problem(configure().with_env("PAPERMUX_TIMEOUT_SECONDS", value)).await;
+        assert_eq!(problem, ConfigurationProblem::InvalidTimeout);
+        assert!(message.contains("PAPERMUX_TIMEOUT_SECONDS"));
+        assert!(!message.contains("secret-marker"));
+    }
+}
+
+fn short_deadline() -> Application {
+    configure()
+        .with_env("PAPERMUX_TIMEOUT_SECONDS", "10")
+        .with_env("PAPERMUX_MAX_WAITING", "1")
+        .create()
+}
+
+async fn advance(seconds: u64) {
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+}
+
+#[laravel::test(app = short_deadline)]
+async fn timeout_leaves_the_only_slot_with_the_parser_until_return_or_unwind(app: Application) {
+    let (papermux, control) = service(&app).await;
+    tokio::time::pause();
+    let mut expected = Vec::new();
+    for document in ["hold-success", "hold-fail", "hold-panic"] {
+        let built = papermux.bytes(document.as_bytes(), InputFormat::Csv);
+        advance(20).await;
+        let first = pending(built.markdown()).await;
+        control.started(document).await;
+        expected.push(document);
+        advance(9).await;
+        let first = pending(first).await;
+        advance(2).await;
+        let result = immediate(first).await;
+        assert!(matches!(result, Err(PaperMuxError::Timeout)), "{result:?}");
+        assert_eq!(control.0.active.load(Ordering::SeqCst), 1);
+
+        let next = pending(csv(&papermux, "next")).await;
+        assert!(is_overloaded(&immediate(csv(&papermux, "full")).await));
+        assert_eq!(control.starts(), expected);
+        control.release(document);
+        assert_eq!(watchdog(next).await.unwrap(), "done:next");
+        assert_eq!(
+            watchdog(csv(&papermux, "after")).await.unwrap(),
+            "done:after"
+        );
+        expected.extend(["next", "after"]);
+        assert_eq!(control.starts(), expected);
+        assert_eq!(control.peak(), 1);
+    }
+}
+
+#[laravel::test(app = two_waiting)]
+async fn expired_waiter_frees_its_place_without_reading_or_disrupting_fifo(app: Application) {
+    let (papermux, control) = service(&app).await;
+    tokio::time::pause();
+    let held = pending(csv(&papermux, "hold-slot")).await;
+    control.started("hold-slot").await;
+    let path = scratch("expired.csv");
+    let expired = pending(papermux.file(&path).markdown()).await;
+    advance(40).await;
+    let second = enqueue(csv(&papermux, "second")).await;
+    assert!(is_overloaded(&immediate(csv(&papermux, "full")).await));
+    advance(19).await;
+    let expired = pending(expired).await;
+    advance(2).await;
+    let result = immediate(expired).await;
+    assert!(matches!(result, Err(PaperMuxError::Timeout)), "{result:?}");
+    assert!(matches!(immediate(held).await, Err(PaperMuxError::Timeout)));
+    let third = enqueue(csv(&papermux, "third")).await;
+    control.release("hold-slot");
+    for waiter in [second, third] {
+        watchdog(waiter).await.unwrap().unwrap();
+    }
+    assert_eq!(control.starts(), ["hold-slot", "second", "third"]);
+}
+
+// A named pipe lets the test observe File::open and hold read_to_end
+// until the writer is dropped, without guessing when the reader runs.
+#[cfg(unix)]
+fn pipe(name: &str) -> PathBuf {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    let path = scratch(name);
+    mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+    path
+}
+
+#[cfg(unix)]
+async fn writer(path: &std::path::Path) -> std::fs::File {
+    use rustix::fs::{Mode, OFlags, open};
+    let start = std::time::Instant::now();
+    loop {
+        match open(path, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
+            Ok(fd) => {
+                std::fs::remove_file(path).unwrap();
+                return fd.into();
+            }
+            Err(rustix::io::Errno::NXIO) if start.elapsed() < WATCHDOG => {
+                tokio::task::yield_now().await
+            }
+            Err(error) => panic!("waiting for the reader: {error}"),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[laravel::test(app = short_deadline)]
+async fn a_late_read_holds_capacity_but_never_reaches_the_parser(app: Application) {
+    use std::io::Write;
+    let (papermux, control) = service(&app).await;
+    tokio::time::pause();
+    let path = pipe("late.csv");
+    let reading = pending(papermux.file(&path).markdown()).await;
+    let mut source = writer(&path).await;
+    advance(11).await;
+    assert!(matches!(
+        immediate(reading).await,
+        Err(PaperMuxError::Timeout)
+    ));
+    let next = pending(csv(&papermux, "next")).await;
+    assert!(is_overloaded(&immediate(csv(&papermux, "full")).await));
+    source.write_all(b"late").unwrap();
+    drop(source);
+    assert_eq!(watchdog(next).await.unwrap(), "done:next");
+    assert_eq!(control.starts(), ["next"]);
+}
+
+#[cfg(unix)]
+#[laravel::test(app = short_deadline)]
+async fn queue_read_and_parse_share_ten_seconds(app: Application) {
+    use std::io::Write;
+    let (papermux, control) = service(&app).await;
+    tokio::time::pause();
+    let held = pending(csv(&papermux, "hold-slot")).await;
+    control.started("hold-slot").await;
+    let path = pipe("cumulative.csv");
+    let request = enqueue(papermux.file(&path).markdown()).await;
+    advance(4).await;
+    control.release("hold-slot");
+    watchdog(held).await.unwrap();
+
+    let mut source = writer(&path).await;
+    advance(4).await;
+    source.write_all(b"hold-parse").unwrap();
+    drop(source);
+    control.started("hold-parse").await;
+    advance(1).await;
+    assert!(!request.is_finished());
+    advance(2).await;
+    let result = watchdog(request).await.unwrap();
+    control.release("hold-parse");
+    assert!(matches!(result, Err(PaperMuxError::Timeout)), "{result:?}");
+    watchdog(csv(&papermux, "after")).await.unwrap();
+    assert_eq!(control.starts(), ["hold-slot", "hold-parse", "after"]);
+}
+
+// Use one busy blocking thread so submitted closures cannot start until
+// the test has advanced the clock. Run the nested runtime off the app's
+// async thread and retain the app context for Laravel storage and tasks.
+async fn with_one_blocking_thread(test: impl Future<Output = ()> + Send + 'static) {
+    let context = laravel::context::Context::current().unwrap();
+    tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(context.scope(test));
+    })
+    .await
+    .unwrap();
+}
+
+#[laravel::test(app = short_deadline)]
+async fn a_parser_queued_on_the_blocking_executor_cannot_start_late(app: Application) {
+    let (papermux, control) = service(&app).await;
+    with_one_blocking_thread(async move {
+        let (release, hold) = std::sync::mpsc::channel();
+        let busy = tokio::task::spawn_blocking(move || hold.recv_timeout(WATCHDOG).unwrap());
+        let first = pending(csv(&papermux, "queued")).await;
+        control.submission().notified().await;
+        advance(11).await;
+        assert!(matches!(
+            immediate(first).await,
+            Err(PaperMuxError::Timeout)
+        ));
+        release.send(()).unwrap();
+        busy.await.unwrap();
+        assert_eq!(watchdog(csv(&papermux, "next")).await.unwrap(), "done:next");
+        assert_eq!(control.starts(), ["next"]);
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[laravel::test(app = short_deadline)]
+async fn deferred_file_and_disk_reads_never_open_an_expired_document(app: Application) {
+    use rustix::fs::inotify;
+    let (papermux, control) = service(&app).await;
+    let disk = laravel::storage::fake("local").unwrap();
+    disk.put("deferred.csv", "unopened").await.unwrap();
+    let path = disk.path("deferred.csv").unwrap().unwrap();
+    with_one_blocking_thread(async move {
+        for source in [papermux.file(&path), papermux.disk("local", "deferred.csv")] {
+            let events = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
+            inotify::add_watch(&events, &path, inotify::WatchFlags::OPEN).unwrap();
+            let (release, hold) = std::sync::mpsc::channel();
+            let busy = tokio::task::spawn_blocking(move || hold.recv_timeout(WATCHDOG).unwrap());
+            let reading = pending(source.markdown()).await;
+            // The other driver submits its parser behind the read.
+            let other = pending(
+                papermux
+                    .bytes(b"queued".as_slice(), InputFormat::Csv)
+                    .driver("other")
+                    .markdown(),
+            )
+            .await;
+            control.submission().notified().await;
+            advance(11).await;
+            assert!(matches!(
+                immediate(reading).await,
+                Err(PaperMuxError::Timeout)
+            ));
+            assert!(matches!(
+                immediate(other).await,
+                Err(PaperMuxError::Timeout)
+            ));
+            release.send(()).unwrap();
+            busy.await.unwrap();
+            watchdog(csv(&papermux, "next")).await.unwrap();
+            assert_eq!(
+                rustix::io::read(events, &mut [0u8; 128]),
+                Err(rustix::io::Errno::WOULDBLOCK)
+            );
+        }
+        assert_eq!(control.starts(), ["next", "next"]);
+    })
+    .await;
+}
+
+#[laravel::test(app = short_deadline)]
+async fn a_timeout_propagates_through_laravel_as_504(app: Application) {
+    let (papermux, control) = service(&app).await;
+    tokio::time::pause();
+    let (response, ()) = tokio::join!(app.get("/slow").into_future(), async {
+        control.started("hold-http").await;
+        advance(11).await;
+    });
+    control.release("hold-http");
+    response.assert_status(504);
+    watchdog(csv(&papermux, "after")).await.unwrap();
+}
+
+// Poll the waiter only after both its permit and timer are ready.
+#[laravel::test(app = short_deadline)]
+async fn expiry_wins_a_race_with_an_available_slot_or_result(app: Application) {
+    let (papermux, control) = service(&app).await;
+    tokio::time::pause();
+    let first = pending(csv(&papermux, "hold-first")).await;
+    control.started("hold-first").await;
+    let waiter = pending(csv(&papermux, "expired")).await;
+    control.release("hold-first");
+    // Wait for the first driver to finish, leaving the waiter unpolled.
+    watchdog(first).await.unwrap();
+    advance(11).await;
+    assert!(matches!(
+        immediate(waiter).await,
+        Err(PaperMuxError::Timeout)
+    ));
+    let late = pending(csv(&papermux, "ready")).await;
+    watchdog(csv(&papermux, "after")).await.unwrap();
+    advance(11).await;
+    assert!(matches!(immediate(late).await, Err(PaperMuxError::Timeout)));
+    assert_eq!(control.starts(), ["hold-first", "ready", "after"]);
 }

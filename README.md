@@ -58,15 +58,24 @@ The provider discovers the `PaperMuxConfig` section from the environment:
 |---|---|---|
 | `PAPERMUX_DRIVER` | `anydoc` | The default driver, used by every extraction that names none |
 | `PAPERMUX_MAX_INPUT_BYTES` | `26214400` (25 MiB) | The application's [input size limit](#input-size-limit) |
+| `PAPERMUX_TIMEOUT_SECONDS` | `60` | Total seconds per [extraction](#extraction-deadlines) |
+| `PAPERMUX_ANYDOC_SLOTS` | `2` | Concurrent AnyDoc extractions per process |
+| `PAPERMUX_MAX_WAITING` | `16` | Waiting places per driver. Set to zero to reject requests when all slots are busy. |
 
 Or set them in Rust, which overrides the environment:
 
 ```rust
-use papermux_laravel::PaperMuxConfig;
+use laravel::Application;
+use papermux_laravel::{PaperMuxConfig, PaperMuxServiceProvider};
 
-Application::configure().with_config(|config, _| {
-    config.section_mut::<PaperMuxConfig>().driver = "scanner".into();
-})
+let app = Application::configure()
+    .with_providers(|providers| {
+        providers.add(PaperMuxServiceProvider);
+    })
+    .with_config(|config, _| {
+        config.section_mut::<PaperMuxConfig>().timeout_seconds = 30;
+    })
+    .create();
 ```
 
 **Checked at boot.** The completed configuration is validated when the application boots, after every service provider and `with_services` callback has registered its drivers. The application does not start if a driver name is invalid, duplicated or reserved, the limit is zero, or the default driver is not registered (`UnknownDefaultDriver`) or not compiled in (`UnavailableDefaultDriver`). The boot error is a `PaperMuxError::InvalidConfiguration { problem }` that says what to change, for example:
@@ -102,7 +111,11 @@ impl Driver for CsvLines {
 }
 ```
 
-PaperMux asks `supports` before reading the source, so a driver only ever receives formats it declared; answer quickly, consistently and without I/O. A driver receives an `Input`: the document's bytes, already read within the input size limit, and its resolved `InputFormat`, already checked against the content's container signature. It never handles paths, uploads, storage disks or limits, so the same driver works for every source. One driver instance serves every extraction, concurrently, so it must be `Send + Sync`. Run parsing that takes more than a few microseconds on a blocking thread with `laravel::task::spawn_blocking`, taking the bytes with `input.into_bytes()` rather than copying them. Return PaperMux's typed errors (`InvalidDocument`, `ExtractionFailed` and so on) and keep engine messages, which can quote the document, out of them. An unwinding panic while the driver extracts fails the extraction with `ParserPanicked` (see [Panics](#panics)); resume a blocking thread's panic with `std::panic::resume_unwind(error.into_panic())` when `try_into_panic` succeeds, so it reaches the same boundary. To unit-test a driver without an application, build its input with `Input::new(bytes, format)`.
+PaperMux asks `supports` before reading the source, so a driver only ever receives formats it declared; answer quickly, consistently and without I/O. A driver receives an `Input`: the document's bytes, already read within the input size limit, and its resolved `InputFormat`, already checked against the content's container signature. It never handles paths, uploads, storage disks or limits, so the same driver works for every source. One driver instance serves every extraction, concurrently, so it must be `Send + Sync`.
+
+For expensive parsing, move the entire `Input` into `laravel::task::spawn_blocking`. Call `input.check_deadline()?` **inside the closure** immediately before parsing, since the closure may have waited for a thread. Await the blocking task so the extraction slot stays occupied until the parser finishes. See the [custom driver example](examples/custom_driver.rs).
+
+Return PaperMux's typed errors (`InvalidDocument`, `ExtractionFailed` and so on) and keep engine messages, which can quote the document, out of them. An unwinding panic while the driver extracts fails the extraction with `ParserPanicked` (see [Panics](#panics)); resume a blocking thread's panic with `std::panic::resume_unwind(error.into_panic())` when `try_into_panic` succeeds, so it reaches the same boundary. To unit-test a driver without an application, build its input with `Input::new(bytes, format)`.
 
 Register drivers by name in the application's `with_services` callback, or from a package's service provider `register` method, with the `RegistersDrivers` extension:
 
@@ -386,6 +399,29 @@ The limit is enforced against the bytes actually read, not only file metadata, s
 
 The limit counts source bytes only. It does not bound decompression or parser memory: a small compressed document can expand well beyond it.
 
+### Extraction deadlines
+
+The **60-second** budget starts when `markdown()` is first polled. Building a request uses none of it. Waiting for a slot, reading and validating the document, parsing and returning the result share one deadline. After 15 seconds in the queue and 10 seconds reading, 35 seconds remain.
+
+Set `PAPERMUX_TIMEOUT_SECONDS` or `PaperMuxConfig::timeout_seconds` to a positive whole number of seconds. Zero, malformed or unrepresentable values fail at boot with `ConfigurationProblem::InvalidTimeout`.
+
+Each custom driver has one slot by default. Set `PaperMuxConfig::driver_slots` by driver name to change it. Requests wait in arrival order. A full queue returns `Overloaded` immediately. If a waiter reaches its deadline, it leaves the queue without reading its source.
+
+```rust
+use papermux_laravel::{PaperMux, PaperMuxError};
+
+async fn preview(papermux: &PaperMux) -> laravel::Result<String> {
+    match papermux.file("storage/app/report.pdf").markdown().await {
+        Ok(markdown) => Ok(markdown),
+        Err(PaperMuxError::Overloaded) => Ok("Busy. Try again later.".into()),
+        Err(PaperMuxError::Timeout) => Ok("Preview timed out. Processing may still be running.".into()),
+        Err(error) => Err(error.into()),
+    }
+}
+```
+
+A timeout ends the caller's wait. An active read or parser may keep its slot until it finishes or unwinds. PaperMux discards late results and never retries automatically because a retry could overlap the original work. Guaranteed termination would require process isolation.
+
 ### Errors
 
 `PaperMuxError` integrates with Laravel's error handling:
@@ -399,6 +435,8 @@ The limit counts source bytes only. It does not bound decompression or parser me
 | `InvalidDocument` | 422 | A damaged, incomplete or encrypted document in a supported format |
 | `NeedsOcr` | 422 | PDF pages are scanned or image-only |
 | `ExtractionFailed` | 422 | Any other engine failure, such as a safety limit |
+| `Timeout` | 504 | The [extraction deadline](#extraction-deadlines) expired |
+| `Overloaded` | 503 | The driver's slots and waiting places were full |
 | `DriverUnavailable` | 503 | The selected built-in driver is not compiled in |
 | `UnknownDriver` | 500 | The extraction named a driver that is not registered |
 | `InvalidConfiguration` | 500 | Raised at boot, not by an extraction: a `ConfigurationProblem` such as an unknown default driver |

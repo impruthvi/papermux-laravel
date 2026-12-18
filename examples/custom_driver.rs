@@ -126,9 +126,10 @@ fn inline(field: &str) -> String {
 /// copying them. Both drivers declare only CSV, so PaperMux never hands
 /// them anything else.
 async fn parse(input: Input) -> Result<Vec<Vec<String>>, PaperMuxError> {
-    let bytes = input.into_bytes();
     laravel::task::spawn_blocking(move || {
-        let text = std::str::from_utf8(&bytes).map_err(|_| PaperMuxError::InvalidDocument)?;
+        input.check_deadline()?;
+        let text =
+            std::str::from_utf8(input.bytes()).map_err(|_| PaperMuxError::InvalidDocument)?;
         parse_csv(text).ok_or(PaperMuxError::InvalidDocument)
     })
     .await

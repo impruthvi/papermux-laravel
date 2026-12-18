@@ -20,9 +20,13 @@ anydoc = { version = "0.2.5", optional = true }
 laravel-rust = { version = "0.4.0", default-features = false }
 thiserror = "2"
 # Already in the tree through Laravel: extraction slots and their waiting line.
-tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
 # Already in the tree through Laravel: a deterministic rendezvous for
 # overlapping-extraction tests and a runtime for the custom driver example.
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# A real file read whose completion the test controls.
+rustix = { version = "1", features = ["fs"] }

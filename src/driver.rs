@@ -111,8 +111,9 @@ const MAX_NAME_LEN: usize = 64;
 ///
 /// The future runs on an async worker thread. Move parsing that takes more
 /// than a few microseconds onto a blocking thread with
-/// [`laravel::task::spawn_blocking`], taking ownership of the bytes with
-/// [`Input::into_bytes`] rather than copying them.
+/// [`laravel::task::spawn_blocking`]. Move the input into the closure and
+/// call [`Input::check_deadline`] there before parsing, since the closure
+/// may have waited for a blocking thread.
 ///
 /// Each call holds one of the driver's extraction slots, one at a time
 /// unless the application configures more, until its future completes,
@@ -137,8 +138,10 @@ const MAX_NAME_LEN: usize = 64;
 /// # use papermux_laravel::{Input, PaperMuxError};
 /// # fn parse(bytes: &[u8]) -> Result<String, PaperMuxError> { unimplemented!() }
 /// # async fn markdown(input: Input) -> Result<String, PaperMuxError> {
-/// let bytes = input.into_bytes();
-/// match laravel::task::spawn_blocking(move || parse(&bytes)).await {
+/// match laravel::task::spawn_blocking(move || {
+///     input.check_deadline()?;
+///     parse(input.bytes())
+/// }).await {
 ///     Ok(result) => result,
 ///     Err(error) => match error.try_into_panic() {
 ///         Ok(payload) => std::panic::resume_unwind(payload),
@@ -173,7 +176,8 @@ pub trait Driver: Send + Sync + 'static {
     fn supports(&self, format: InputFormat) -> bool;
 
     /// Checks the options a caller gave an extraction, for the resolved
-    /// format, before the source is read.
+    /// format, before the source is read. This runs synchronously on the
+    /// caller, so return promptly without blocking or performing I/O.
     ///
     /// Reject a value the engine cannot use, or an option that does not
     /// apply to the format, with [`OptionsProblem::InvalidValue`] naming the
@@ -204,6 +208,7 @@ pub trait Driver: Send + Sync + 'static {
 /// Formats that share a container, such as DOCX and XLSX, are not yet told
 /// apart, and the content may still be damaged.
 pub struct Input {
+    deadline: Option<crate::extraction::Deadline>,
     bytes: Vec<u8>,
     format: InputFormat,
 }
@@ -224,7 +229,25 @@ impl Input {
     /// constructor does neither.
     #[must_use]
     pub fn new(bytes: Vec<u8>, format: InputFormat) -> Self {
-        Self { bytes, format }
+        Self {
+            bytes,
+            format,
+            deadline: None,
+        }
+    }
+
+    pub(crate) fn with_deadline(mut self, deadline: crate::extraction::Deadline) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// Returns [`PaperMuxError::Timeout`] if the extraction deadline has passed.
+    ///
+    /// Call this inside a blocking closure just before starting deferred
+    /// parsing. PaperMux cannot see a custom driver's private work queue.
+    /// Inputs built directly with [`Input::new`] have no deadline.
+    pub fn check_deadline(&self) -> Result<(), PaperMuxError> {
+        self.deadline.map_or(Ok(()), |deadline| deadline.check())
     }
 
     /// The resolved input format.
@@ -296,18 +319,22 @@ impl<D: Driver> AnyDriver for D {
         // async block, so a panic before the driver returns its future still
         // happens while `Registered::markdown`'s panic boundary polls.
         Box::pin(async move {
-            match options {
-                None => Driver::markdown(self, input, &D::Options::default()).await,
-                Some(options) => {
-                    let options =
-                        options
-                            .get::<D::Options>()
-                            .ok_or(PaperMuxError::InvalidOptions {
-                                problem: OptionsProblem::Mismatched,
-                            })?;
-                    Driver::markdown(self, input, options).await
+            let defaults;
+            let options = match options.as_ref() {
+                None => {
+                    defaults = D::Options::default();
+                    &defaults
                 }
-            }
+                Some(options) => {
+                    options
+                        .get::<D::Options>()
+                        .ok_or(PaperMuxError::InvalidOptions {
+                            problem: OptionsProblem::Mismatched,
+                        })?
+                }
+            };
+            input.check_deadline()?;
+            Driver::markdown(self, input, options).await
         })
     }
 }

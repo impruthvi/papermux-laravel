@@ -1,8 +1,10 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use laravel::http::UploadedFile;
+use tokio::time::Instant;
 
 use crate::driver::{Registered, Unselectable};
 use crate::fake::{Fake, Request};
@@ -36,6 +38,7 @@ pub(crate) enum Service {
         input_size_limit: u64,
         /// Every driver's extraction capacity, shared by all clones.
         pools: Arc<Pools>,
+        timeout: Duration,
     },
     /// A strict fake from [`PaperMux::fake`], which never reads a source.
     Fake(Arc<Fake>),
@@ -66,6 +69,9 @@ impl PaperMux {
     /// decompression or parser memory.
     pub const DEFAULT_INPUT_SIZE_LIMIT: u64 = 25 * 1024 * 1024;
 
+    /// Default time to wait for an extraction, in seconds.
+    pub const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
+
     /// The default number of extraction slots for the built-in `anydoc`
     /// driver, per process.
     pub const DEFAULT_ANYDOC_SLOTS: u32 = 2;
@@ -90,6 +96,15 @@ impl PaperMux {
         }
         if config.max_input_bytes == 0 {
             return Err(invalid(ConfigurationProblem::InvalidInputSizeLimit));
+        }
+        let timeout = Duration::from_secs(config.timeout_seconds);
+        // Tokio timers count milliseconds. Both that count and the absolute
+        // instant must be representable.
+        if timeout.is_zero()
+            || u64::try_from(timeout.as_millis()).is_err()
+            || Instant::now().checked_add(timeout).is_none()
+        {
+            return Err(invalid(ConfigurationProblem::InvalidTimeout));
         }
         if config.anydoc_slots == 0 {
             return Err(invalid(ConfigurationProblem::InvalidSlots {
@@ -127,6 +142,7 @@ impl PaperMux {
                 default_driver,
                 input_size_limit: config.max_input_bytes,
                 pools: Arc::new(pools),
+                timeout,
             },
         })
     }
@@ -263,12 +279,14 @@ impl PaperMux {
                 default_driver,
                 input_size_limit,
                 pools,
+                timeout,
             } => (
                 *input_size_limit,
                 Target::Real {
                     driver: Ok(Arc::clone(default_driver)),
                     drivers: Arc::clone(drivers),
                     pools: Arc::clone(pools),
+                    timeout: *timeout,
                 },
             ),
             Service::Fake(fake) => (
@@ -320,6 +338,7 @@ enum Target {
         driver: Result<Arc<Registered>, Unselectable>,
         drivers: Arc<Drivers>,
         pools: Arc<Pools>,
+        timeout: Duration,
     },
     Fake {
         /// The driver named for this extraction, or `None` for the default.
@@ -427,6 +446,9 @@ impl Extraction {
 
     /// Extracts the document as Markdown with the selected driver.
     ///
+    /// The [deadline](crate#deadlines) starts on first poll. Expiry returns
+    /// [`PaperMuxError::Timeout`] even if a parser is still running.
+    ///
     /// Everything that can be known without the document is checked first,
     /// in this order, so a rejected request reads nothing and runs no
     /// parser:
@@ -451,7 +473,7 @@ impl Extraction {
     /// future is dropped first; see [Capacity](crate#capacity). PaperMux
     /// never retries, switches drivers or returns another output.
     pub async fn markdown(self) -> Result<String, PaperMuxError> {
-        let (driver, pools) = match self.target {
+        let (driver, pools, timeout) = match self.target {
             // Answered before the source is resolved, so nothing is read.
             Target::Fake { driver, fake } => {
                 return fake.markdown(Request {
@@ -462,20 +484,32 @@ impl Extraction {
                     options: self.options,
                 });
             }
-            Target::Real { driver, pools, .. } => (driver?, pools),
+            Target::Real {
+                driver,
+                pools,
+                timeout,
+                ..
+            } => (driver?, pools, timeout),
         };
-        let format = self.source.format(self.format)?;
-        if !driver.supports(format, Capability::Markdown) {
+        let deadline = Deadline::start(timeout)?;
+        let format = self.source.format(self.format);
+        deadline.check()?;
+        let format = format?;
+        let supported = driver.supports(format, Capability::Markdown);
+        deadline.check()?;
+        if !supported {
             return Err(PaperMuxError::UnsupportedFormat);
         }
-        driver.check_options(self.options.as_ref(), format)?;
+        let validation = driver.check_options(self.options.as_ref(), format);
+        deadline.check()?;
+        validation?;
 
         // Admission happens in the same poll as the checks above and the
         // first poll of the wait below, so arrival order is waiting order.
         let ticket = pools.get(driver.name()).admit()?;
         // While waiting, the request is only this future: dropping it leaves
         // the line and nothing of the request has been read.
-        let slot = ticket.slot().await;
+        let slot = deadline.wait(ticket.slot()).await?;
 
         // From here the work owns the slot. It runs as its own task, so a
         // caller that stops waiting detaches it without cancelling it: the
@@ -484,10 +518,13 @@ impl Extraction {
         let (source, limit, options) = (self.source, self.input_size_limit, self.options);
         let work = spawn(async move {
             let _slot = slot;
-            let input = source.read(format, limit).await?;
-            driver.markdown(input, options).await
+            let input = source.read(format, limit, deadline).await?;
+            deadline.check()?;
+            driver
+                .markdown(input.with_deadline(deadline), options)
+                .await
         });
-        match work.await {
+        match deadline.wait(work).await? {
             Ok(result) => result,
             Err(error) => match error.try_into_panic() {
                 // A panic outside the driver's panic boundary, such as while
@@ -511,5 +548,37 @@ where
     match laravel::context::Context::current() {
         Some(_) => laravel::task::spawn(work),
         None => tokio::spawn(work),
+    }
+}
+
+/// One monotonic cutoff shared by the caller and its independently owned work.
+#[derive(Clone, Copy)]
+pub(crate) struct Deadline(Instant);
+
+impl Deadline {
+    pub(crate) fn start(timeout: Duration) -> Result<Self, PaperMuxError> {
+        Instant::now()
+            .checked_add(timeout)
+            .map(Self)
+            .ok_or(PaperMuxError::InvalidConfiguration {
+                problem: ConfigurationProblem::InvalidTimeout,
+            })
+    }
+
+    pub(crate) fn check(self) -> Result<(), PaperMuxError> {
+        if Instant::now() >= self.0 {
+            Err(PaperMuxError::Timeout)
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn wait<F: Future>(self, future: F) -> Result<F::Output, PaperMuxError> {
+        let output = tokio::time::timeout_at(self.0, future)
+            .await
+            .map_err(|_| PaperMuxError::Timeout)?;
+        // Tokio polls the future first, even when the timer is also ready.
+        self.check()?;
+        Ok(output)
     }
 }

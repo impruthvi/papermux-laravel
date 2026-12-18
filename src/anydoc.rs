@@ -41,8 +41,9 @@ impl Driver for AnyDoc {
         // PaperMux asks `supports` before reading, so this only fails for an
         // input built directly.
         let format = engine_format(resolved).ok_or(PaperMuxError::UnsupportedFormat)?;
-        let bytes = input.into_bytes();
         laravel::task::spawn_blocking(move || {
+            input.check_deadline()?;
+            let bytes = input.bytes();
             // Formats sharing a ZIP or OLE container are told apart by the
             // identity their specifications designate: a package's `mimetype`
             // or main-part content type, or a compound file's content stream.
@@ -55,7 +56,7 @@ impl Driver for AnyDoc {
             // text can contain. Plain text has already been checked for an
             // opening binary signature, so it skips this step.
             if !resolved.is_plain_text()
-                && anydoc::Format::from_bytes(&bytes).is_some_and(|detected| detected != format)
+                && anydoc::Format::from_bytes(bytes).is_some_and(|detected| detected != format)
             {
                 return Err(PaperMuxError::InvalidInput {
                     reason: InvalidInputReason::FormatMismatch,
@@ -63,7 +64,8 @@ impl Driver for AnyDoc {
             }
             // The format is named, so AnyDoc selects its parser without
             // sniffing the content again; it reads nothing beyond these bytes.
-            anydoc::to_markdown_bytes(&bytes, format).map_err(classify)
+            input.check_deadline()?;
+            anydoc::to_markdown_bytes(bytes, format).map_err(classify)
         })
         .await
         .unwrap_or_else(|error| match error.try_into_panic() {
