@@ -10,7 +10,7 @@ PaperMux v0.1 runs [AnyDoc](https://github.com/firecrawl/anydoc) locally by defa
 
 ### Requirements and installation
 
-Use Rust 1.99 or newer and Laravel Rust 0.4. This is a **pre-release** installation from source. Put a checkout or unpacked crate in a directory named `papermux-laravel`. From its parent, create a sibling application:
+Use Rust 1.99 or newer and Laravel Rust 0.4. Create an application:
 
 ```sh
 cargo new --bin --vcs none paper-demo
@@ -21,7 +21,7 @@ Add these entries under the existing `[dependencies]` in the application's `Carg
 
 ```toml
 laravel-rust = { version = "0.4.0", default-features = false }
-papermux-laravel = { path = "../papermux-laravel" }
+papermux-laravel = "0.1"
 ```
 
 ### Register the provider and inject the service
@@ -57,10 +57,10 @@ fn main() -> ExitCode {
 }
 ```
 
-Run the command on the included synthetic DOCX. Look for `# Harbor Lantern Field Notes` and `**quartzite tide marker**` in the output.
+Run the command on the synthetic sample DOCX from the repository. Look for `# Harbor Lantern Field Notes` and `**quartzite tide marker**` in the output.
 
 ```sh
-cp ../papermux-laravel/tests/fixtures/field-notes.docx report.docx
+curl -fsSL -o report.docx https://raw.githubusercontent.com/impruthvi/papermux-laravel/main/tests/fixtures/field-notes.docx
 cargo generate-lockfile
 cargo run --locked -- document:markdown report.docx
 ```
@@ -166,7 +166,7 @@ Move expensive parsing to `laravel::task::spawn_blocking`, check `input.check_de
 **Custom only:** replace the PaperMux dependency with the following and set `PAPERMUX_DRIVER=lines` after registering `Lines`. Without a usable default, real application boot fails. Check `cargo tree` for feature unification if another dependency also enables PaperMux.
 
 ```toml
-papermux-laravel = { path = "../papermux-laravel", default-features = false }
+papermux-laravel = { version = "0.1", default-features = false }
 ```
 
 ## Testing with `PaperMux::fake()`
@@ -220,12 +220,11 @@ Build your application with its own lockfile. Deploy the release executable, nor
 <details>
 <summary>Reproduce the quick start in Docker</summary>
 
-Use a clean build context containing only the unpacked `papermux-laravel/` crate and the quick start's `paper-demo/` with `Cargo.toml`, `Cargo.lock`, `src/main.rs` and `report.docx`. Save this as `Dockerfile` beside those directories. Do not include secrets, local build outputs or other application files.
+Use a clean build context containing only the quick start's `paper-demo/` with `Cargo.toml`, `Cargo.lock`, `src/main.rs` and `report.docx`. Save this as `Dockerfile` beside that directory. Do not include secrets, local build outputs or other application files.
 
 ```dockerfile
 FROM rust:1.100-slim-bookworm AS build
 WORKDIR /build
-COPY papermux-laravel/ papermux-laravel/
 COPY paper-demo/ paper-demo/
 WORKDIR /build/paper-demo
 RUN rustc -Vv && cargo fetch --locked
