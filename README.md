@@ -2,6 +2,12 @@
 
 # PaperMux for Laravel Rust
 
+[![CI](https://github.com/impruthvi/papermux-laravel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/impruthvi/papermux-laravel/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/papermux-laravel)](https://crates.io/crates/papermux-laravel)
+[![docs.rs](https://img.shields.io/docsrs/papermux-laravel)](https://docs.rs/papermux-laravel)
+[![MSRV](https://img.shields.io/crates/msrv/papermux-laravel)](#compatibility)
+[![License: MIT](https://img.shields.io/crates/l/papermux-laravel)](LICENSE)
+
 Extract Markdown from a file, bytes, an upload or a Laravel storage disk. Inject **one service** into HTTP handlers, queue jobs and console commands. Change the driver without rewriting the extraction call, and test the same code without reading a document.
 
 PaperMux v0.1 runs [AnyDoc](https://github.com/firecrawl/anydoc) locally by default. It adds consistent input limits, bounded concurrency, deadlines and typed errors. It does **not** send documents to a hosted extraction service, perform OCR or offer outputs other than Markdown. Use it for [trusted or controlled workloads](#security-and-operational-limits).
