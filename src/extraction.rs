@@ -5,6 +5,7 @@ use std::sync::Arc;
 use laravel::http::UploadedFile;
 
 use crate::driver::{Registered, Unselectable};
+use crate::fake::{Fake, Request};
 use crate::options::ExtractionOptions;
 use crate::source::Source;
 use crate::{
@@ -21,18 +22,37 @@ use crate::{
 /// service, so concurrent extractions keep their own choices.
 #[derive(Clone)]
 pub struct PaperMux {
-    drivers: Arc<Drivers>,
-    default_driver: Arc<Registered>,
-    input_size_limit: u64,
+    pub(crate) service: Service,
+}
+
+/// What answers the service's extractions.
+#[derive(Clone)]
+pub(crate) enum Service {
+    /// The application's configured drivers.
+    Real {
+        drivers: Arc<Drivers>,
+        default_driver: Arc<Registered>,
+        input_size_limit: u64,
+    },
+    /// A strict fake from [`PaperMux::fake`], which never reads a source.
+    Fake(Arc<Fake>),
 }
 
 /// Shows the default driver's name and the limit, never the drivers' state.
 impl fmt::Debug for PaperMux {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PaperMux")
-            .field("default_driver", &self.default_driver.name())
-            .field("input_size_limit", &self.input_size_limit)
-            .finish_non_exhaustive()
+        match &self.service {
+            Service::Real {
+                default_driver,
+                input_size_limit,
+                ..
+            } => f
+                .debug_struct("PaperMux")
+                .field("default_driver", &default_driver.name())
+                .field("input_size_limit", input_size_limit)
+                .finish_non_exhaustive(),
+            Service::Fake(fake) => fmt::Debug::fmt(fake, f),
+        }
     }
 }
 
@@ -66,9 +86,11 @@ impl PaperMux {
             })
         })?;
         Ok(Self {
-            drivers,
-            default_driver,
-            input_size_limit: config.max_input_bytes,
+            service: Service::Real {
+                drivers,
+                default_driver,
+                input_size_limit: config.max_input_bytes,
+            },
         })
     }
 
@@ -96,7 +118,10 @@ impl PaperMux {
     /// extraction can still fail, for example because the document is
     /// damaged.
     pub fn supports(&self, format: InputFormat, capability: Capability) -> bool {
-        self.default_driver.supports(format, capability)
+        match &self.service {
+            Service::Real { default_driver, .. } => default_driver.supports(format, capability),
+            Service::Fake(fake) => fake.supports(None, format, capability).unwrap_or(false),
+        }
     }
 
     /// Whether the named driver offers the capability for the format, for
@@ -123,7 +148,12 @@ impl PaperMux {
         format: InputFormat,
         capability: Capability,
     ) -> Result<bool, PaperMuxError> {
-        Ok(self.drivers.select(driver)?.supports(format, capability))
+        match &self.service {
+            Service::Real { drivers, .. } => {
+                Ok(drivers.select(driver)?.supports(format, capability))
+            }
+            Service::Fake(fake) => fake.supports(Some(driver), format, capability),
+        }
     }
 
     /// Starts an extraction from a local file. Nothing is read until an
@@ -190,12 +220,31 @@ impl PaperMux {
     }
 
     fn extraction(&self, source: Source, format: Option<InputFormat>) -> Extraction {
+        let (input_size_limit, target) = match &self.service {
+            Service::Real {
+                drivers,
+                default_driver,
+                input_size_limit,
+            } => (
+                *input_size_limit,
+                Target::Real {
+                    driver: Ok(Arc::clone(default_driver)),
+                    drivers: Arc::clone(drivers),
+                },
+            ),
+            Service::Fake(fake) => (
+                Self::DEFAULT_INPUT_SIZE_LIMIT,
+                Target::Fake {
+                    driver: None,
+                    fake: Arc::clone(fake),
+                },
+            ),
+        };
         Extraction {
             source,
             format,
-            input_size_limit: self.input_size_limit,
-            driver: Ok(Arc::clone(&self.default_driver)),
-            drivers: Arc::clone(&self.drivers),
+            input_size_limit,
+            target,
             options: None,
         }
     }
@@ -217,20 +266,38 @@ pub struct Extraction {
     source: Source,
     format: Option<InputFormat>,
     input_size_limit: u64,
-    /// The selected driver, or why the selected name has none. A failed
-    /// selection is reported when an output is requested, before any I/O.
-    driver: Result<Arc<Registered>, Unselectable>,
-    drivers: Arc<Drivers>,
+    /// What answers the extraction, with its selected driver.
+    target: Target,
     /// Options for the selected driver, if the caller gave any.
     options: Option<ExtractionOptions>,
+}
+
+/// What answers an extraction.
+#[derive(Clone)]
+enum Target {
+    Real {
+        /// The selected driver, or why the selected name has none. A failed
+        /// selection is reported when an output is requested, before any I/O.
+        driver: Result<Arc<Registered>, Unselectable>,
+        drivers: Arc<Drivers>,
+    },
+    Fake {
+        /// The driver named for this extraction, or `None` for the default.
+        driver: Option<String>,
+        fake: Arc<Fake>,
+    },
 }
 
 /// Shows the request's shape, never the source's location or contents.
 impl fmt::Debug for Extraction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let driver = match &self.target {
+            Target::Real { driver, .. } => driver.as_ref().map(|driver| driver.name()),
+            Target::Fake { driver, .. } => Ok(driver.as_deref().unwrap_or("default")),
+        };
         f.debug_struct("Extraction")
             .field("source", &self.source.kind())
-            .field("driver", &self.driver.as_ref().map(|driver| driver.name()))
+            .field("driver", &driver)
             .field("format", &self.format)
             .field("input_size_limit", &self.input_size_limit)
             .field(
@@ -271,7 +338,10 @@ impl Extraction {
     /// reported when an output is requested, before the source is read.
     /// PaperMux never falls back to another driver.
     pub fn driver(mut self, name: &str) -> Self {
-        self.driver = self.drivers.select(name);
+        match &mut self.target {
+            Target::Real { driver, drivers } => *driver = drivers.select(name),
+            Target::Fake { driver, .. } => *driver = Some(name.to_owned()),
+        }
         self
     }
 
@@ -334,7 +404,19 @@ impl Extraction {
     /// against the format, before the selected driver alone is called once.
     /// PaperMux never retries, switches drivers or returns another output.
     pub async fn markdown(self) -> Result<String, PaperMuxError> {
-        let driver = self.driver?;
+        let driver = match self.target {
+            // Answered before the source is resolved, so nothing is read.
+            Target::Fake { driver, fake } => {
+                return fake.markdown(Request {
+                    source: self.source,
+                    driver,
+                    format: self.format,
+                    input_size_limit: self.input_size_limit,
+                    options: self.options,
+                });
+            }
+            Target::Real { driver, .. } => driver?,
+        };
         let format = self.source.format(self.format)?;
         if !driver.supports(format, Capability::Markdown) {
             return Err(PaperMuxError::UnsupportedFormat);

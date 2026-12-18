@@ -415,6 +415,114 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Testing
+//!
+//! Swap the service for a strict fake with [`PaperMux::fake`] and Laravel's
+//! `app.swap`. Every handler, job and command that injects [`PaperMux`] then
+//! gets the fake. It answers the extractions a test programs, records every
+//! request for assertions, and never reads a source or runs an engine, so
+//! tests need no documents, storage or native libraries:
+//!
+//! ```no_run
+//! use laravel::container::Inject;
+//! use laravel::testing::prelude::*;
+//! use papermux_laravel::{ExpectedExtraction, InputFormat, PaperMux, PaperMuxError};
+//!
+//! async fn show_permit(papermux: Inject<PaperMux>) -> laravel::Result<String> {
+//!     let permit = papermux.disk("documents", "permits/17.pdf").driver("scanner");
+//!     match permit.markdown().await {
+//!         Ok(markdown) => Ok(markdown),
+//!         Err(PaperMuxError::NeedsOcr { .. }) => Ok("Upload a PDF with text.".to_owned()),
+//!         Err(error) => Err(error.into()),
+//!     }
+//! }
+//!
+//! # fn create() -> Application { unimplemented!() }
+//! #[laravel::test(app = create)]
+//! async fn a_scanned_permit_asks_for_a_pdf_with_text(app: Application) {
+//!     let papermux = app.swap(PaperMux::fake());
+//!     papermux.with_driver("scanner", [InputFormat::Pdf]).fails(
+//!         ExpectedExtraction::disk("documents", "permits/17.pdf").driver("scanner"),
+//!         PaperMuxError::NeedsOcr { pages: vec![1], page_count: 1 },
+//!     );
+//!
+//!     app.get("/permits/17").await.assert_ok().assert_see("Upload a PDF with text.");
+//!
+//!     papermux
+//!         .assert_extracted(ExpectedExtraction::disk("documents", "permits/17.pdf").driver("scanner"))
+//!         .assert_extracted_count(1);
+//! }
+//! # fn main() {}
+//! ```
+//!
+//! The fake is strict:
+//!
+//! - Each [`returns`](PaperMux::returns) or [`fails`](PaperMux::fails)
+//!   answers one extraction that matches its [`ExpectedExtraction`] exactly:
+//!   source, driver, format hint, input size limit and options.
+//! - An extraction that matches nothing programmed panics, explaining how it
+//!   differs from what is programmed. It never returns empty Markdown.
+//! - [`assert_all_extracted`](PaperMux::assert_all_extracted) fails if a
+//!   programmed extraction was never requested or an unexpected one was. A
+//!   fake dropped in either state fails the test too, even if the application
+//!   swallowed the failure.
+//!
+//! Before matching, the fake rejects a request the way a real service would
+//! before reading anything: an undeclared driver with
+//! [`PaperMuxError::UnknownDriver`], and a format that does not resolve or that
+//! the driver does not support with [`PaperMuxError::UnsupportedFormat`] or
+//! [`PaperMuxError::InvalidInput`]. Configure capabilities with
+//! [`supporting`](PaperMux::supporting) and
+//! [`with_driver`](PaperMux::with_driver). Discovery answers from them and
+//! is never recorded.
+//!
+//! A fake has no drivers or configuration of its own, so three things differ
+//! from a real service:
+//!
+//! - It cannot check that options are the selected driver's type or values.
+//!   Program a rejection with [`fails`](PaperMux::fails) and
+//!   [`PaperMuxError::InvalidOptions`].
+//! - Its input size limit is [`PaperMux::DEFAULT_INPUT_SIZE_LIMIT`], not the
+//!   application's configured limit.
+//! - It knows a driver by name only once
+//!   [`with_driver`](PaperMux::with_driver) declares it. That includes an
+//!   application's default driver when an extraction names it explicitly,
+//!   which the fake records as a named driver, not the default.
+//!
+//! Each fake records only its own requests, so applications and tests running
+//! at the same time never see each other's. Diagnostics show the source's kind,
+//! the driver, the format hint, the limit and the options' type, never a path,
+//! key, upload name, document byte, Markdown or option value.
+//!
+//! `#[laravel::test(app = ..)]` boots the application before the test runs,
+//! and booting builds the real service, checking its configuration. A build
+//! without a usable default driver, such as one with no default features and
+//! no custom drivers, therefore swaps the fake in its test factory, before
+//! boot, and tests program it through `resolve`:
+//!
+//! ```no_run
+//! # use laravel::testing::prelude::*;
+//! # use papermux_laravel::{ExpectedExtraction, PaperMux};
+//! # fn configure() -> laravel::foundation::ApplicationBuilder { unimplemented!() }
+//! fn create() -> Application {
+//!     let app = configure().create();
+//!     app.swap(PaperMux::fake());
+//!     app
+//! }
+//!
+//! #[laravel::test(app = create)]
+//! async fn imports_the_report(app: Application) {
+//!     let papermux = app.resolve::<PaperMux>().await;
+//!     papermux.returns(ExpectedExtraction::file("storage/app/q3.docx"), "# Q3");
+//!     // ...
+//! }
+//! # fn main() {}
+//! ```
+//!
+//! An application that is not faked is still checked when it boots. A fake
+//! only shows how the application handles PaperMux's outcomes, never that a
+//! real engine extracts a document correctly.
 
 #[cfg(feature = "anydoc")]
 mod anydoc;
@@ -423,6 +531,7 @@ mod config;
 mod driver;
 mod error;
 mod extraction;
+mod fake;
 mod format;
 mod options;
 mod provider;
@@ -433,5 +542,6 @@ pub use config::PaperMuxConfig;
 pub use driver::{Driver, Drivers, Input, RegistersDrivers};
 pub use error::{ConfigurationProblem, InvalidInputReason, OptionsProblem, PaperMuxError};
 pub use extraction::{Extraction, PaperMux};
+pub use fake::ExpectedExtraction;
 pub use format::InputFormat;
 pub use provider::PaperMuxServiceProvider;
