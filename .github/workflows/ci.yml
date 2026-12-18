@@ -41,7 +41,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (master)
         with:
           toolchain: ${{ matrix.rust }}
           components: ${{ matrix.quality && 'rustfmt, clippy' || '' }}
@@ -85,11 +85,31 @@ jobs:
           cargo build --all-features --locked
           cargo test --all-features --locked
 
-      - name: Formatting, Clippy and documentation
+      - name: Formatting and Clippy
         if: matrix.quality
         run: |
           cargo fmt --all --check
           cargo clippy --all-targets --locked -- -D warnings
           cargo clippy --all-targets --no-default-features --locked -- -D warnings
           cargo clippy --all-targets --all-features --locked -- -D warnings
+
+      - name: Documentation
+        if: matrix.quality
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
           cargo doc --no-deps --all-features --locked
+          cargo doc --no-deps --no-default-features --locked
+
+      # The include list in Cargo.toml decides what a release ships. Guard it
+      # against internal planning and agent files.
+      - name: Package contents
+        if: matrix.quality
+        shell: bash
+        run: |
+          files=$(cargo package --list --locked)
+          printf '%s\n' "$files"
+          if leaked=$(printf '%s\n' "$files" | grep -E '^(\.scratch/|AGENTS\.md$|docs/adr/|docs/research/)'); then
+            printf '::error::Internal files would be packaged:\n%s\n' "$leaked"
+            exit 1
+          fi
