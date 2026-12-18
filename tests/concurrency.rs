@@ -884,9 +884,14 @@ async fn expired_waiter_frees_its_place_without_reading_or_disrupting_fifo(app: 
 // until the writer is dropped, without guessing when the reader runs.
 #[cfg(unix)]
 fn pipe(name: &str) -> PathBuf {
-    use rustix::fs::{CWD, Mode, mkfifoat};
     let path = scratch(name);
-    mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+    // rustix does not expose mkfifoat on macOS.
+    let status = std::process::Command::new("mkfifo")
+        .args(["-m", "600"])
+        .arg(&path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed for {path:?}: {status}");
     path
 }
 
