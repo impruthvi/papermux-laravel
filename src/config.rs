@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use laravel::config::Section;
 
 use crate::PaperMux;
+use crate::driver::{DEFAULT_DRIVER, built_in};
 
 /// PaperMux's configuration section, read from the environment.
 ///
@@ -30,7 +31,7 @@ use crate::PaperMux;
 pub struct PaperMuxConfig {
     /// The default driver: the registered driver for extractions that do
     /// not name one (`PAPERMUX_DRIVER`, `anydoc` by default).
-    #[env("PAPERMUX_DRIVER", default = "anydoc")]
+    #[env("PAPERMUX_DRIVER", default = DEFAULT_DRIVER.name.to_owned())]
     pub driver: String,
 
     /// The application's input size limit, in source bytes
@@ -67,14 +68,11 @@ pub struct PaperMuxConfig {
 }
 
 impl PaperMuxConfig {
-    /// The name of the built-in driver whose slots are `anydoc_slots`.
-    pub(crate) const ANYDOC: &'static str = "anydoc";
-
     /// The extraction slots configured for a registered driver, or its
     /// default.
     pub(crate) fn slots(&self, driver: &str) -> u32 {
-        if driver == Self::ANYDOC {
-            return self.anydoc_slots;
+        if let Some(policy) = built_in(driver) {
+            return (policy.slots)(self);
         }
         self.driver_slots
             .get(driver)

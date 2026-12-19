@@ -2,6 +2,8 @@ use std::fmt;
 
 use laravel::errors::Status;
 
+use crate::driver::built_in;
+
 /// Why an extraction could not produce output.
 ///
 /// Messages are fixed so diagnostics never include engine output, source
@@ -330,22 +332,18 @@ impl fmt::Display for ConfigurationProblem {
             Self::InvalidInputSizeLimit => f.write_str(
                 "the input size limit (PAPERMUX_MAX_INPUT_BYTES) must be at least 1 byte",
             ),
-            Self::InvalidSlots { driver } if driver == "anydoc" => f.write_str(
-                "the `anydoc` driver's extraction slots (PAPERMUX_ANYDOC_SLOTS) must be at least 1",
-            ),
             Self::InvalidSlots { driver } => write!(
                 f,
-                "the `{driver}` driver's extraction slots (`driver_slots`) must be at least 1"
+                "the `{driver}` driver's extraction slots ({}) must be at least 1",
+                built_in(driver).map_or("`driver_slots`", |policy| policy.slots_env)
             ),
-            Self::UnknownSlotsDriver { name } if name == "anydoc" => f.write_str(
-                "extraction slots are configured for `anydoc` in `driver_slots`; set \
-                 PAPERMUX_ANYDOC_SLOTS (`anydoc_slots`) instead",
-            ),
-            Self::UnknownSlotsDriver { name } => write!(
-                f,
-                "extraction slots are configured for `{name}` in `driver_slots`, which is not a \
-                 registered custom driver"
-            ),
+            Self::UnknownSlotsDriver { name } => {
+                write!(f, "extraction slots are configured for `{name}` in `driver_slots`")?;
+                match built_in(name) {
+                    Some(policy) => write!(f, "; set {} (`{}`) instead", policy.slots_env, policy.slots_field),
+                    None => f.write_str(", which is not a registered custom driver"),
+                }
+            }
         }
     }
 }

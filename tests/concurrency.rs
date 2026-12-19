@@ -476,7 +476,7 @@ async fn zero_anydoc_slots_stop_the_application_from_booting() {
 #[laravel::test]
 async fn slots_for_a_driver_that_is_not_registered_stop_the_application_from_booting() {
     for name in ["gates", "anydoc"] {
-        let (problem, message) = boot_problem(slots(name, 2)).await;
+        let (problem, message) = boot_problem(slots(name, 987654321)).await;
 
         assert_eq!(
             problem,
@@ -484,6 +484,11 @@ async fn slots_for_a_driver_that_is_not_registered_stop_the_application_from_boo
             "{name}"
         );
         assert!(message.contains(&format!("`{name}`")), "{message}");
+        assert!(message.contains("driver_slots"), "{message}");
+        assert!(!message.contains("987654321"), "{message}");
+        if name == "anydoc" {
+            assert!(message.contains("PAPERMUX_ANYDOC_SLOTS"), "{message}");
+        }
     }
 }
 
@@ -833,7 +838,23 @@ fn the_default_limits_are_two_anydoc_slots_one_per_custom_driver_and_sixteen_wai
 #[cfg(feature = "anydoc")]
 #[laravel::test(app = create)]
 async fn anydoc_runs_two_extractions_at_once_with_sixteen_waiting_by_default(app: Application) {
-    let (papermux, _control) = service(&app).await;
+    assert_anydoc_admission(&app, 18).await;
+}
+
+#[cfg(feature = "anydoc")]
+#[laravel::test]
+async fn anydoc_uses_its_configured_slots_even_as_an_override() {
+    let app = configure()
+        .with_env("PAPERMUX_ANYDOC_SLOTS", "3")
+        .with_env("PAPERMUX_MAX_WAITING", "0")
+        .create();
+    app.boot().await.expect("boots");
+    assert_anydoc_admission(&app, 3).await;
+}
+
+#[cfg(feature = "anydoc")]
+async fn assert_anydoc_admission(app: &Application, capacity: usize) {
+    let (papermux, _control) = service(app).await;
     let anydoc = |n: usize| {
         papermux
             .bytes(
@@ -844,11 +865,11 @@ async fn anydoc_runs_two_extractions_at_once_with_sixteen_waiting_by_default(app
             .markdown()
     };
     let mut admitted = Vec::new();
-    for n in 0..18 {
+    for n in 0..capacity {
         admitted.push(pending(anydoc(n)).await);
     }
 
-    let rejected = immediate(anydoc(18)).await;
+    let rejected = immediate(anydoc(capacity)).await;
 
     assert!(is_overloaded(&rejected), "{rejected:?}");
     for (n, extraction) in admitted.into_iter().enumerate() {

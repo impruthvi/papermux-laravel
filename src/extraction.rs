@@ -6,7 +6,7 @@ use std::time::Duration;
 use laravel::http::UploadedFile;
 use tokio::time::Instant;
 
-use crate::driver::{Registered, Unselectable};
+use crate::driver::{BUILT_INS, Registered, Unselectable, built_in};
 use crate::fake::{Fake, Request};
 use crate::options::ExtractionOptions;
 use crate::pool::Pools;
@@ -106,13 +106,15 @@ impl PaperMux {
         {
             return Err(invalid(ConfigurationProblem::InvalidTimeout));
         }
-        if config.anydoc_slots == 0 {
-            return Err(invalid(ConfigurationProblem::InvalidSlots {
-                driver: PaperMuxConfig::ANYDOC.to_owned(),
-            }));
+        for policy in BUILT_INS {
+            if (policy.slots)(config) == 0 {
+                return Err(invalid(ConfigurationProblem::InvalidSlots {
+                    driver: policy.name.to_owned(),
+                }));
+            }
         }
         for (name, &slots) in &config.driver_slots {
-            if name == PaperMuxConfig::ANYDOC || !drivers.names().any(|driver| driver == name) {
+            if built_in(name).is_some() || !drivers.names().any(|driver| driver == name) {
                 return Err(invalid(ConfigurationProblem::UnknownSlotsDriver {
                     name: name.clone(),
                 }));

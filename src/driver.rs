@@ -13,12 +13,34 @@ use std::task::{Context, Poll};
 use laravel::container::Registrar;
 
 use crate::options::ExtractionOptions;
-use crate::{Capability, ConfigurationProblem, InputFormat, OptionsProblem, PaperMuxError};
+use crate::{
+    Capability, ConfigurationProblem, InputFormat, OptionsProblem, PaperMuxConfig, PaperMuxError,
+};
 
-/// The names of PaperMux's built-in drivers. They are reserved whether or not
-/// their Cargo feature is enabled, so enabling one later cannot change what an
-/// application's own registration means.
-const BUILT_IN: &[&str] = &["anydoc"];
+pub(crate) struct BuiltIn {
+    pub name: &'static str,
+    factory: Option<fn() -> Box<dyn AnyDriver>>,
+    pub slots: fn(&PaperMuxConfig) -> u32,
+    pub slots_env: &'static str,
+    pub slots_field: &'static str,
+}
+
+pub(crate) const DEFAULT_DRIVER: BuiltIn = BuiltIn {
+    name: "anydoc",
+    #[cfg(feature = "anydoc")]
+    factory: Some(|| Box::new(crate::anydoc::AnyDoc)),
+    #[cfg(not(feature = "anydoc"))]
+    factory: None,
+    slots: |config| config.anydoc_slots,
+    slots_env: "PAPERMUX_ANYDOC_SLOTS",
+    slots_field: "anydoc_slots",
+};
+
+pub(crate) const BUILT_INS: &[BuiltIn] = &[DEFAULT_DRIVER];
+
+pub(crate) fn built_in(name: &str) -> Option<&'static BuiltIn> {
+    BUILT_INS.iter().find(|policy| policy.name == name)
+}
 
 /// The longest driver name accepted, in bytes.
 const MAX_NAME_LEN: usize = 64;
@@ -440,16 +462,15 @@ pub struct Drivers {
 
 impl Default for Drivers {
     fn default() -> Self {
-        #[cfg_attr(
-            not(feature = "anydoc"),
-            expect(unused_mut, reason = "only built-in drivers are added here")
-        )]
         let mut drivers = Self {
             registered: Vec::new(),
             problems: Vec::new(),
         };
-        #[cfg(feature = "anydoc")]
-        drivers.insert("anydoc".to_owned(), crate::anydoc::AnyDoc);
+        for policy in BUILT_INS {
+            if let Some(create) = policy.factory {
+                drivers.insert(policy.name.to_owned(), create());
+            }
+        }
         drivers
     }
 }
@@ -464,23 +485,20 @@ impl Drivers {
         let name = name.into();
         let problem = if !is_valid_name(&name) {
             ConfigurationProblem::InvalidDriverName { name }
-        } else if BUILT_IN.contains(&name.as_str()) {
+        } else if built_in(&name).is_some() {
             ConfigurationProblem::ReservedDriverName { name }
         } else if self.get(&name).is_some() {
             ConfigurationProblem::DuplicateDriver { name }
         } else {
-            self.insert(name, driver);
+            self.insert(name, Box::new(driver));
             return self;
         };
         self.problems.push(problem);
         self
     }
 
-    fn insert(&mut self, name: String, driver: impl Driver) {
-        self.registered.push(Arc::new(Registered {
-            name,
-            driver: Box::new(driver),
-        }));
+    fn insert(&mut self, name: String, driver: Box<dyn AnyDriver>) {
+        self.registered.push(Arc::new(Registered { name, driver }));
     }
 
     fn get(&self, name: &str) -> Option<&Arc<Registered>> {
@@ -502,7 +520,7 @@ impl Drivers {
     pub(crate) fn select(&self, name: &str) -> Result<Arc<Registered>, Unselectable> {
         match self.get(name) {
             Some(driver) => Ok(Arc::clone(driver)),
-            None if BUILT_IN.contains(&name) => Err(Unselectable::Unavailable),
+            None if built_in(name).is_some() => Err(Unselectable::Unavailable),
             None => Err(Unselectable::Unknown),
         }
     }
