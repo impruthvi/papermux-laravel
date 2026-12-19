@@ -12,6 +12,18 @@ Extract Markdown from a file, bytes, an upload or a Laravel storage disk. Inject
 
 PaperMux v0.1 runs [AnyDoc](https://github.com/firecrawl/anydoc) locally by default. It adds consistent input limits, bounded concurrency, deadlines and typed errors. It does **not** send documents to a hosted extraction service, perform OCR or offer outputs other than Markdown. Use it for [trusted or controlled workloads](#security-and-operational-limits).
 
+## Why not call a parser crate directly?
+
+You can. In Rust, a parser such as AnyDoc is an ordinary dependency, with no external binary or service. PaperMux is the application layer around it, which you would otherwise build yourself:
+
+- **One injected service** for handlers, jobs and commands, with the same call for files, bytes, uploads and storage disks.
+- **Swappable drivers.** Change or add an engine through configuration without rewriting extraction calls.
+- **Resource control.** Input-size limits, per-driver concurrency slots with a fair waiting line, immediate overload rejection and one deadline per extraction.
+- **Predictable failures.** Typed errors with HTTP statuses, and parser panics contained without leaking document contents.
+- **Testing.** `PaperMux::fake()` replaces extraction in application tests without real documents or engines.
+
+If one parser in one place is all you need, depending on it directly is simpler.
+
 ## Quick start
 
 ### Requirements and installation
