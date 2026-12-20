@@ -20,7 +20,7 @@ use crate::{
 
 pub(crate) struct BuiltIn {
     pub name: &'static str,
-    factory: Option<fn() -> Arc<dyn AnyDriver>>,
+    factory: Option<fn(String) -> Registered>,
     pub slots: fn(&PaperMuxConfig) -> u32,
     pub slots_env: &'static str,
     pub slots_field: &'static str,
@@ -29,7 +29,7 @@ pub(crate) struct BuiltIn {
 pub(crate) const DEFAULT_DRIVER: BuiltIn = BuiltIn {
     name: "anydoc",
     #[cfg(feature = "anydoc")]
-    factory: Some(|| Arc::new(crate::anydoc::AnyDoc)),
+    factory: Some(|name| Registered::with_documents(name, crate::anydoc::AnyDoc)),
     #[cfg(not(feature = "anydoc"))]
     factory: None,
     slots: |config| config.anydoc_slots,
@@ -417,6 +417,15 @@ pub(crate) struct Registered {
 }
 
 impl Registered {
+    fn with_documents(name: String, driver: impl DocumentDriver) -> Self {
+        let driver = Arc::new(driver);
+        Self {
+            name,
+            driver: driver.clone(),
+            documents: Some(driver),
+        }
+    }
+
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
@@ -554,7 +563,9 @@ impl Default for Drivers {
         };
         for policy in BUILT_INS {
             if let Some(create) = policy.factory {
-                drivers.insert(policy.name.to_owned(), create(), None);
+                drivers
+                    .registered
+                    .push(Arc::new(create(policy.name.to_owned())));
             }
         }
         drivers
@@ -568,7 +579,11 @@ impl Drivers {
     /// starting with a letter or digit. Built-in names such as `anydoc` are
     /// reserved.
     pub fn add(&mut self, name: impl Into<String>, driver: impl Driver) -> &mut Self {
-        self.register(name.into(), Arc::new(driver), None)
+        self.register(Registered {
+            name: name.into(),
+            driver: Arc::new(driver),
+            documents: None,
+        })
     }
 
     /// Register one instance for both Markdown and structured extraction.
@@ -577,41 +592,28 @@ impl Drivers {
         name: impl Into<String>,
         driver: impl DocumentDriver,
     ) -> &mut Self {
-        let driver = Arc::new(driver);
-        self.register(name.into(), driver.clone(), Some(driver))
+        self.register(Registered::with_documents(name.into(), driver))
     }
 
-    fn register(
-        &mut self,
-        name: String,
-        driver: Arc<dyn AnyDriver>,
-        documents: Option<Arc<dyn AnyDocumentDriver>>,
-    ) -> &mut Self {
-        let problem = if !is_valid_name(&name) {
-            ConfigurationProblem::InvalidDriverName { name }
-        } else if built_in(&name).is_some() {
-            ConfigurationProblem::ReservedDriverName { name }
-        } else if self.get(&name).is_some() {
-            ConfigurationProblem::DuplicateDriver { name }
+    fn register(&mut self, registration: Registered) -> &mut Self {
+        let problem = if !is_valid_name(&registration.name) {
+            ConfigurationProblem::InvalidDriverName {
+                name: registration.name,
+            }
+        } else if built_in(&registration.name).is_some() {
+            ConfigurationProblem::ReservedDriverName {
+                name: registration.name,
+            }
+        } else if self.get(&registration.name).is_some() {
+            ConfigurationProblem::DuplicateDriver {
+                name: registration.name,
+            }
         } else {
-            self.insert(name, driver, documents);
+            self.registered.push(Arc::new(registration));
             return self;
         };
         self.problems.push(problem);
         self
-    }
-
-    fn insert(
-        &mut self,
-        name: String,
-        driver: Arc<dyn AnyDriver>,
-        documents: Option<Arc<dyn AnyDocumentDriver>>,
-    ) {
-        self.registered.push(Arc::new(Registered {
-            name,
-            driver,
-            documents,
-        }));
     }
 
     fn get(&self, name: &str) -> Option<&Arc<Registered>> {

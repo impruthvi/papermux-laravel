@@ -4,7 +4,8 @@ use laravel::container::Inject;
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
 use papermux_laravel::{
-    Capability, InputFormat, InvalidInputReason, PaperMux, PaperMuxError, PaperMuxServiceProvider,
+    BlockKind, Capability, Content, InputFormat, InvalidInputReason, PaperMux, PaperMuxError,
+    PaperMuxServiceProvider,
 };
 
 /// PaperMux's documented defaults, pinned so ambient `PAPERMUX_*` variables
@@ -71,6 +72,180 @@ async fn scanned(papermux: Inject<PaperMux>) -> laravel::Result<String> {
 
 fn create() -> Application {
     configure().create()
+}
+
+#[laravel::test(app = create)]
+async fn anydoc_document_validation_precedes_parsing(app: Application) {
+    let service = app.resolve::<PaperMux>().await;
+    assert!(!service.supports(InputFormat::Pdf, Capability::Document));
+    assert!(matches!(
+        service
+            .file(fixture("missing.pdf"))
+            .driver("anydoc")
+            .document()
+            .await,
+        Err(PaperMuxError::UnsupportedCapability)
+    ));
+    assert!(matches!(
+        service
+            .file(fixture("field-notes.docx"))
+            .max_input_bytes(1)
+            .document()
+            .await,
+        Err(PaperMuxError::InputTooLarge { limit: 1 })
+    ));
+    assert!(matches!(
+        service
+            .bytes(fixture_bytes("field-notes.docx"), InputFormat::Xlsx)
+            .document()
+            .await,
+        Err(PaperMuxError::InvalidInput {
+            reason: InvalidInputReason::FormatMismatch
+        })
+    ));
+    assert!(matches!(
+        service
+            .bytes(b"PK\x03\x04 damaged".as_slice(), InputFormat::Xlsx)
+            .document()
+            .await,
+        Err(PaperMuxError::InvalidDocument)
+    ));
+}
+
+#[laravel::test(app = create)]
+async fn anydoc_document_keeps_ledger_structure(app: Application) {
+    let service = app.resolve::<PaperMux>().await;
+    let doc = service
+        .file(fixture("tide-ledger.odt"))
+        .document()
+        .await
+        .unwrap();
+    let Content::Continuous(blocks) = doc.content else {
+        panic!("unexpected pages")
+    };
+    let mut kinds = blocks.iter().map(|block| &block.kind);
+    assert!(kinds.any(
+        |kind| matches!(kind, BlockKind::Heading { text, level: Some(1) } if text == "Tide Ledger")
+    ));
+    assert!(kinds.any(|kind| matches!(kind, BlockKind::Paragraph(text) if text.contains("copper buoy") && !text.contains("**"))));
+    assert!(kinds.any(|kind| matches!(kind, BlockKind::List { ordered: false, items } if items.iter().any(|item| item.trim() == "Saltmarsh lookout"))));
+    assert!(kinds.any(|kind| matches!(kind, BlockKind::Table(table) if table.rows.iter().any(|row| row.cells[0].text == "Morning" && row.cells[1].text == "1.4 m"))));
+    assert!(
+        kinds.any(
+            |kind| matches!(kind, BlockKind::Paragraph(text) if text.contains("Ledger closed"))
+        )
+    );
+}
+
+#[laravel::test(app = create)]
+async fn anydoc_documents_preserve_spans_headers_and_note_text(app: Application) {
+    let service = app.resolve::<PaperMux>().await;
+    let doc = service
+        .file(fixture("watch-log.odt"))
+        .document()
+        .await
+        .unwrap();
+    let Content::Continuous(blocks) = doc.content else {
+        panic!("unexpected pages")
+    };
+    let BlockKind::Table(table) = &blocks[0].kind else {
+        panic!("missing table")
+    };
+    let rows = &table.rows;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].cells.len(), 1);
+    let header = &rows[0].cells[0];
+    assert_eq!(header.text, "Watch log");
+    assert_eq!(header.column_span, 2);
+    assert_eq!(header.is_header, Some(true));
+    assert_eq!(rows[1].cells[0].text, "North");
+    assert_eq!(rows[1].cells[0].row_span, 2);
+    assert_eq!(rows[1].cells[0].is_header, Some(false));
+    assert_eq!(rows[2].cells.len(), 1);
+    assert_eq!(rows[2].cells[0].text, "Dusk");
+    assert!(
+        matches!(&blocks.last().unwrap().kind, BlockKind::Text(text) if text.contains("Local time"))
+    );
+}
+
+#[laravel::test(app = create)]
+async fn notes_follow_first_reference_not_definition_order(app: Application) {
+    let service = app.resolve::<PaperMux>().await;
+    let doc = service
+        .file(fixture("note-order.docx"))
+        .document()
+        .await
+        .unwrap();
+    let Content::Continuous(blocks) = doc.content else {
+        panic!("unexpected pages")
+    };
+    let notes: Vec<_> = blocks
+        .iter()
+        .filter_map(|block| match &block.kind {
+            BlockKind::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notes, ["Morning", "Evening"]);
+}
+
+#[laravel::test(app = create)]
+async fn anydoc_extracts_continuous_documents_in_reading_order(app: Application) {
+    let service = app.resolve::<PaperMux>().await;
+    for case in CASES {
+        use InputFormat::*;
+        let (first, last) = match case.format {
+            Docx => ("Harbor Lantern", "1007 hPa"),
+            Doc | Odt | Rtf => ("copper buoy", "1.4 m"),
+            Epub => ("Lamp Oil", "Two long blasts"),
+            Xlsx | Xls | Ods => ("Gullrock", "Wren Halloway"),
+            Csv => ("Salt, cod", "Quiet Heron"),
+            Pptx | Ppt | Odp => ("amber pennant", "Log every flare"),
+            Pdf => continue,
+            _ => panic!("untested format"),
+        };
+        assert!(service.supports(case.format, Capability::Document));
+        let doc = service
+            .bytes(fixture_bytes(case.fixture), case.format)
+            .document()
+            .await
+            .unwrap();
+        assert_eq!(doc.format, case.format);
+        assert_eq!(doc.page_count(), None);
+        assert_eq!((doc.title, doc.author, doc.subject), (None, None, None));
+        let Content::Continuous(blocks) = doc.content else {
+            panic!("unexpected pages")
+        };
+        assert!(blocks.iter().all(|block| block.bounding_box.is_none()));
+        assert!(
+            document_text(&blocks)
+                .split_once(first)
+                .is_some_and(|(_, rest)| rest.contains(last)),
+            "{}",
+            case.fixture
+        );
+    }
+}
+
+fn document_text(blocks: &[papermux_laravel::Block]) -> String {
+    let mut text = Vec::new();
+    for block in blocks {
+        match &block.kind {
+            BlockKind::Heading { text: value, .. }
+            | BlockKind::Paragraph(value)
+            | BlockKind::Text(value) => text.push(value.as_str()),
+            BlockKind::List { items, .. } => text.extend(items.iter().map(String::as_str)),
+            BlockKind::Table(table) => text.extend(
+                table
+                    .rows
+                    .iter()
+                    .flat_map(|row| &row.cells)
+                    .map(|cell| cell.text.as_str()),
+            ),
+            _ => panic!("unexpected block"),
+        }
+    }
+    text.join("\n")
 }
 
 /// One original fixture per advertised format, with text and Markdown

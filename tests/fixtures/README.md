@@ -7,6 +7,8 @@ The MIT license covers original project work, not third-party resources.
 | Fixture | Source | Made with |
 |---|---|---|
 | `field-notes.docx` | — | Original DOCX from the first extraction slice |
+| `watch-log.odt` | `sources/watch-log.py` | Python standard library; merged header, vertical span and footnote |
+| `note-order.docx` | `sources/note-order.py` | Python standard library; reversed footnote definitions |
 | `tide-ledger.{odt,doc,rtf}` | `sources/tide-ledger.html` | LibreOffice: HTML (StarWriter) to ODT, then ODT to DOC and RTF |
 | `tide-ledger.pdf` | `sources/tide-ledger.html` | `sources/tide-ledger.py` with ReportLab, as described below |
 | `beacons.{xlsx,xls,ods}` | `sources/beacons.fods` | LibreOffice |
