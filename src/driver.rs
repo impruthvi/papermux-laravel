@@ -14,12 +14,13 @@ use laravel::container::Registrar;
 
 use crate::options::ExtractionOptions;
 use crate::{
-    Capability, ConfigurationProblem, InputFormat, OptionsProblem, PaperMuxConfig, PaperMuxError,
+    Capability, ConfigurationProblem, Document, InputFormat, OptionsProblem, PaperMuxConfig,
+    PaperMuxError,
 };
 
 pub(crate) struct BuiltIn {
     pub name: &'static str,
-    factory: Option<fn() -> Box<dyn AnyDriver>>,
+    factory: Option<fn() -> Arc<dyn AnyDriver>>,
     pub slots: fn(&PaperMuxConfig) -> u32,
     pub slots_env: &'static str,
     pub slots_field: &'static str,
@@ -28,7 +29,7 @@ pub(crate) struct BuiltIn {
 pub(crate) const DEFAULT_DRIVER: BuiltIn = BuiltIn {
     name: "anydoc",
     #[cfg(feature = "anydoc")]
-    factory: Some(|| Box::new(crate::anydoc::AnyDoc)),
+    factory: Some(|| Arc::new(crate::anydoc::AnyDoc)),
     #[cfg(not(feature = "anydoc"))]
     factory: None,
     slots: |config| config.anydoc_slots,
@@ -224,6 +225,19 @@ pub trait Driver: Send + Sync + 'static {
     ) -> impl Future<Output = Result<String, PaperMuxError>> + Send;
 }
 
+/// Opt in through [`Drivers::add_document_driver`] to offer both operations.
+pub trait DocumentDriver: Driver {
+    /// Declare support without I/O, for formats accepted by [`Driver::supports`].
+    fn supports_document(&self, format: InputFormat) -> bool;
+
+    /// Return plain text in reading order, with one-based pages when available.
+    fn document(
+        &self,
+        input: Input,
+        options: &Self::Options,
+    ) -> impl Future<Output = Result<Document, PaperMuxError>> + Send;
+}
+
 /// A document resolved for a driver.
 ///
 /// By the time a driver sees it, the source has been read, the input size
@@ -304,7 +318,7 @@ impl fmt::Debug for Input {
     }
 }
 
-type MarkdownFuture<'a> = Pin<Box<dyn Future<Output = Result<String, PaperMuxError>> + Send + 'a>>;
+type DriverFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, PaperMuxError>> + Send + 'a>>;
 
 /// [`Driver`] in a form that can be stored behind a pointer.
 trait AnyDriver: Send + Sync {
@@ -314,7 +328,11 @@ trait AnyDriver: Send + Sync {
         options: Option<&ExtractionOptions>,
         format: InputFormat,
     ) -> Result<(), OptionsProblem>;
-    fn markdown(&self, input: Input, options: Option<ExtractionOptions>) -> MarkdownFuture<'_>;
+    fn markdown(
+        &self,
+        input: Input,
+        options: Option<ExtractionOptions>,
+    ) -> DriverFuture<'_, String>;
 }
 
 impl<D: Driver> AnyDriver for D {
@@ -338,35 +356,64 @@ impl<D: Driver> AnyDriver for D {
         }
     }
 
-    fn markdown(&self, input: Input, options: Option<ExtractionOptions>) -> MarkdownFuture<'_> {
-        // Everything, including `Driver::markdown` itself, runs inside the
-        // async block, so a panic before the driver returns its future still
-        // happens while `Registered::markdown`'s panic boundary polls.
+    fn markdown(
+        &self,
+        input: Input,
+        options: Option<ExtractionOptions>,
+    ) -> DriverFuture<'_, String> {
         Box::pin(async move {
-            let defaults;
-            let options = match options.as_ref() {
-                None => {
-                    defaults = D::Options::default();
-                    &defaults
-                }
-                Some(options) => {
-                    options
-                        .get::<D::Options>()
-                        .ok_or(PaperMuxError::InvalidOptions {
-                            problem: OptionsProblem::Mismatched,
-                        })?
-                }
-            };
+            let mut defaults = None;
+            let options = typed_options(options.as_ref(), &mut defaults)?;
             input.check_deadline()?;
             Driver::markdown(self, input, options).await
         })
     }
 }
 
+trait AnyDocumentDriver: Send + Sync {
+    fn supports_document(&self, format: InputFormat) -> bool;
+    fn document(
+        &self,
+        input: Input,
+        options: Option<ExtractionOptions>,
+    ) -> DriverFuture<'_, Document>;
+}
+
+impl<D: DocumentDriver> AnyDocumentDriver for D {
+    fn supports_document(&self, format: InputFormat) -> bool {
+        DocumentDriver::supports_document(self, format)
+    }
+    fn document(
+        &self,
+        input: Input,
+        options: Option<ExtractionOptions>,
+    ) -> DriverFuture<'_, Document> {
+        Box::pin(async move {
+            let mut defaults = None;
+            let options = typed_options(options.as_ref(), &mut defaults)?;
+            input.check_deadline()?;
+            DocumentDriver::document(self, input, options).await
+        })
+    }
+}
+
+fn typed_options<'a, O: Default + 'static>(
+    options: Option<&'a ExtractionOptions>,
+    defaults: &'a mut Option<O>,
+) -> Result<&'a O, PaperMuxError> {
+    match options {
+        None => Ok(defaults.get_or_insert_with(O::default)),
+        Some(options) => options.get().ok_or(PaperMuxError::InvalidOptions {
+            problem: OptionsProblem::Mismatched,
+        }),
+    }
+}
+
 /// A driver registered under a name.
 pub(crate) struct Registered {
     name: String,
-    driver: Box<dyn AnyDriver>,
+    driver: Arc<dyn AnyDriver>,
+    documents: Option<Arc<dyn AnyDocumentDriver>>,
 }
 
 impl Registered {
@@ -377,9 +424,26 @@ impl Registered {
     /// Whether the driver offers the capability for the format. Asks the
     /// driver's own declaration, never reads or parses a document.
     pub(crate) fn supports(&self, format: InputFormat, capability: Capability) -> bool {
-        match capability {
-            Capability::Markdown => self.driver.supports(format),
+        self.check_support(format, capability).is_ok()
+    }
+
+    pub(crate) fn check_support(
+        &self,
+        format: InputFormat,
+        capability: Capability,
+    ) -> Result<(), PaperMuxError> {
+        if !self.driver.supports(format) {
+            return Err(PaperMuxError::UnsupportedFormat);
         }
+        if capability == Capability::Document
+            && !self
+                .documents
+                .as_ref()
+                .is_some_and(|driver| driver.supports_document(format))
+        {
+            return Err(PaperMuxError::UnsupportedCapability);
+        }
+        Ok(())
     }
 
     /// Checks the extraction's options against the driver's options type,
@@ -395,10 +459,9 @@ impl Registered {
             .map_err(|problem| PaperMuxError::InvalidOptions { problem })
     }
 
-    /// Runs the driver within the panic boundary. Every driver, built-in or
-    /// registered, is called through here and nowhere else.
+    /// Runs Markdown extraction within the panic boundary.
     pub(crate) async fn markdown(
-        &self,
+        self: Arc<Self>,
         input: Input,
         options: Option<ExtractionOptions>,
     ) -> Result<String, PaperMuxError> {
@@ -406,6 +469,29 @@ impl Registered {
         // own `markdown`, including any work it does before returning a
         // future, first runs when the boundary polls.
         PanicBoundary(self.driver.markdown(input, options)).await
+    }
+
+    pub(crate) async fn document(
+        self: Arc<Self>,
+        input: Input,
+        options: Option<ExtractionOptions>,
+    ) -> Result<Document, PaperMuxError> {
+        let driver = self
+            .documents
+            .as_ref()
+            .ok_or(PaperMuxError::UnsupportedCapability)?;
+        let format = input.format();
+        let mut document = PanicBoundary(driver.document(input, options)).await?;
+        document.format = format;
+        if let crate::Content::Paginated(pages) = &document.content
+            && pages
+                .iter()
+                .enumerate()
+                .any(|(index, page)| page.number != index + 1)
+        {
+            return Err(PaperMuxError::ExtractionFailed);
+        }
+        Ok(document)
     }
 }
 
@@ -416,10 +502,10 @@ impl Registered {
 /// Only polls of the driver's future are inside the boundary. Panics in
 /// source reading, option checks, the fake or the caller's own code unwind
 /// as usual.
-struct PanicBoundary<'a>(MarkdownFuture<'a>);
+struct PanicBoundary<'a, T>(DriverFuture<'a, T>);
 
-impl Future for PanicBoundary<'_> {
-    type Output = Result<String, PaperMuxError>;
+impl<T> Future for PanicBoundary<'_, T> {
+    type Output = Result<T, PaperMuxError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let future = self.0.as_mut();
@@ -468,7 +554,7 @@ impl Default for Drivers {
         };
         for policy in BUILT_INS {
             if let Some(create) = policy.factory {
-                drivers.insert(policy.name.to_owned(), create());
+                drivers.insert(policy.name.to_owned(), create(), None);
             }
         }
         drivers
@@ -476,13 +562,31 @@ impl Default for Drivers {
 }
 
 impl Drivers {
-    /// Registers a driver under a name.
+    /// Registers Markdown only, even if the driver implements [`DocumentDriver`].
     ///
     /// A name is 1 to 64 lowercase ASCII letters, digits, `-` and `_`,
     /// starting with a letter or digit. Built-in names such as `anydoc` are
     /// reserved.
     pub fn add(&mut self, name: impl Into<String>, driver: impl Driver) -> &mut Self {
-        let name = name.into();
+        self.register(name.into(), Arc::new(driver), None)
+    }
+
+    /// Register one instance for both Markdown and structured extraction.
+    pub fn add_document_driver(
+        &mut self,
+        name: impl Into<String>,
+        driver: impl DocumentDriver,
+    ) -> &mut Self {
+        let driver = Arc::new(driver);
+        self.register(name.into(), driver.clone(), Some(driver))
+    }
+
+    fn register(
+        &mut self,
+        name: String,
+        driver: Arc<dyn AnyDriver>,
+        documents: Option<Arc<dyn AnyDocumentDriver>>,
+    ) -> &mut Self {
         let problem = if !is_valid_name(&name) {
             ConfigurationProblem::InvalidDriverName { name }
         } else if built_in(&name).is_some() {
@@ -490,15 +594,24 @@ impl Drivers {
         } else if self.get(&name).is_some() {
             ConfigurationProblem::DuplicateDriver { name }
         } else {
-            self.insert(name, Box::new(driver));
+            self.insert(name, driver, documents);
             return self;
         };
         self.problems.push(problem);
         self
     }
 
-    fn insert(&mut self, name: String, driver: Box<dyn AnyDriver>) {
-        self.registered.push(Arc::new(Registered { name, driver }));
+    fn insert(
+        &mut self,
+        name: String,
+        driver: Arc<dyn AnyDriver>,
+        documents: Option<Arc<dyn AnyDocumentDriver>>,
+    ) {
+        self.registered.push(Arc::new(Registered {
+            name,
+            driver,
+            documents,
+        }));
     }
 
     fn get(&self, name: &str) -> Option<&Arc<Registered>> {

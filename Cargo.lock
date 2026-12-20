@@ -2471,6 +2471,8 @@ dependencies = [
  "anydoc",
  "laravel-rust",
  "rustix",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
 ]

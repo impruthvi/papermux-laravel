@@ -73,7 +73,7 @@ impl From<&Source> for Described {
 /// extraction that leaves it out too: without [`driver`](Self::driver), only
 /// an extraction with the default driver matches; without
 /// [`options`](Self::options), only one without options. The requested
-/// output is Markdown, the only output in this release.
+/// output is Markdown.
 ///
 /// Its `Debug` output shows the source's kind and the settings, never the
 /// source's location or contents or the options' values.
@@ -510,6 +510,7 @@ impl State {
         let formats = self.formats(driver)?;
         Ok(match capability {
             Capability::Markdown => formats.is_none_or(|formats| formats.contains(&format)),
+            Capability::Document => false,
         })
     }
 
@@ -543,6 +544,11 @@ impl Fake {
         capability: Capability,
     ) -> Result<bool, PaperMuxError> {
         self.state().supports(driver, format, capability)
+    }
+
+    pub(crate) fn document(&self, request: Request) -> Result<crate::Document, PaperMuxError> {
+        self.state().check(&request)?;
+        Err(PaperMuxError::UnsupportedCapability)
     }
 
     pub(crate) fn markdown(&self, request: Request) -> Outcome {

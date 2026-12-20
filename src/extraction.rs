@@ -12,7 +12,8 @@ use crate::options::ExtractionOptions;
 use crate::pool::Pools;
 use crate::source::Source;
 use crate::{
-    Capability, ConfigurationProblem, Drivers, InputFormat, PaperMuxConfig, PaperMuxError,
+    Capability, ConfigurationProblem, Document, Drivers, Input, InputFormat, PaperMuxConfig,
+    PaperMuxError,
 };
 
 /// The injectable extraction service.
@@ -479,16 +480,41 @@ impl Extraction {
     /// future is dropped first; see [Capacity](crate#capacity). PaperMux
     /// never retries, switches drivers or returns another output.
     pub async fn markdown(self) -> Result<String, PaperMuxError> {
+        self.extract(Capability::Markdown, Registered::markdown, Fake::markdown)
+            .await
+    }
+
+    /// Extracts structured content independently of [`Self::markdown`], with
+    /// the same source checks, limits, slots and deadline. A supported format
+    /// without document support fails with [`PaperMuxError::UnsupportedCapability`]
+    /// before options are checked or the source is read.
+    pub async fn document(self) -> Result<Document, PaperMuxError> {
+        self.extract(Capability::Document, Registered::document, Fake::document)
+            .await
+    }
+
+    async fn extract<
+        T: Send + 'static,
+        F: Future<Output = Result<T, PaperMuxError>> + Send + 'static,
+    >(
+        self,
+        capability: Capability,
+        run: fn(Arc<Registered>, Input, Option<ExtractionOptions>) -> F,
+        answer: fn(&Fake, Request) -> Result<T, PaperMuxError>,
+    ) -> Result<T, PaperMuxError> {
         let (driver, pools, timeout) = match self.target {
             // Answered before the source is resolved, so nothing is read.
             Target::Fake { driver, fake } => {
-                return fake.markdown(Request {
-                    source: self.source,
-                    driver,
-                    format: self.format,
-                    input_size_limit: self.input_size_limit,
-                    options: self.options,
-                });
+                return answer(
+                    &fake,
+                    Request {
+                        source: self.source,
+                        driver,
+                        format: self.format,
+                        input_size_limit: self.input_size_limit,
+                        options: self.options,
+                    },
+                );
             }
             Target::Real {
                 driver,
@@ -501,11 +527,9 @@ impl Extraction {
         let format = self.source.format(self.format);
         deadline.check()?;
         let format = format?;
-        let supported = driver.supports(format, Capability::Markdown);
+        let supported = driver.check_support(format, capability);
         deadline.check()?;
-        if !supported {
-            return Err(PaperMuxError::UnsupportedFormat);
-        }
+        supported?;
         let validation = driver.check_options(self.options.as_ref(), format);
         deadline.check()?;
         validation?;
@@ -528,9 +552,7 @@ impl Extraction {
             let _slot = slot;
             let input = source.read(format, limit, deadline).await?;
             deadline.check()?;
-            driver
-                .markdown(input.with_deadline(deadline), options)
-                .await
+            run(driver, input.with_deadline(deadline), options).await
         });
         match deadline.wait(work).await? {
             Ok(result) => result,

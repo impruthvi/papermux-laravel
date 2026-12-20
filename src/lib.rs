@@ -687,6 +687,7 @@
 mod anydoc;
 mod capability;
 mod config;
+mod document;
 mod driver;
 mod error;
 mod extraction;
@@ -699,7 +700,8 @@ mod source;
 
 pub use capability::Capability;
 pub use config::PaperMuxConfig;
-pub use driver::{Driver, Drivers, Input, RegistersDrivers};
+pub use document::{Block, BlockKind, BoundingBox, Cell, Content, Document, Page, Row, Table};
+pub use driver::{DocumentDriver, Driver, Drivers, Input, RegistersDrivers};
 pub use error::{ConfigurationProblem, InvalidInputReason, OptionsProblem, PaperMuxError};
 pub use extraction::{Extraction, PaperMux};
 pub use fake::ExpectedExtraction;

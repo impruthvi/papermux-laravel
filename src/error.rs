@@ -52,6 +52,11 @@ pub enum PaperMuxError {
     #[status(415)]
     UnsupportedFormat,
 
+    /// The driver reads this format but does not offer the requested operation.
+    #[error("The requested operation is not supported for this document format.")]
+    #[status(415)]
+    UnsupportedCapability,
+
     /// The input was rejected before parsing, such as content that
     /// contradicts its format hint.
     #[error("The document input is invalid: {reason}.")]

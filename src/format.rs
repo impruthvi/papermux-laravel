@@ -10,7 +10,8 @@ use crate::PaperMuxError;
 /// A file's format is inferred from the extension each variant names,
 /// matched case-insensitively. Related extensions, such as macro-enabled
 /// `.docm` or binary `.xlsb` workbooks, are not inferred or advertised.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum InputFormat {
     /// WordprocessingML document (`.docx`).
