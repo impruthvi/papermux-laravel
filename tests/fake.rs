@@ -16,9 +16,9 @@ use laravel::http::client::Attachment;
 use laravel::testing::prelude::*;
 use laravel::validation::Valid;
 use papermux_laravel::{
-    Capability, ConfigurationProblem, Driver, ExpectedExtraction, Input, InputFormat,
-    InvalidInputReason, OptionsProblem, PaperMux, PaperMuxError, PaperMuxServiceProvider,
-    RegistersDrivers,
+    Block, BlockKind, Capability, ConfigurationProblem, Content, Document, Driver,
+    ExpectedExtraction, Input, InputFormat, InvalidInputReason, OptionsProblem, Page, PaperMux,
+    PaperMuxError, PaperMuxServiceProvider, RegistersDrivers,
 };
 
 /// PaperMux's documented defaults, pinned so ambient `PAPERMUX_*` variables
@@ -33,6 +33,30 @@ const PAPERMUX_DEFAULTS: [(&str, &str); 5] = [
 
 /// A path nothing ever creates, so any lookup of it would fail.
 const MISSING: &str = "storage/app/never-written/q3-report.docx";
+
+#[laravel::test(app = create)]
+async fn the_same_missing_file_has_independent_outputs(app: Application) {
+    let fake = app.resolve::<PaperMux>().await;
+    let file = ExpectedExtraction::file(MISSING);
+    let document = Document::new(
+        InputFormat::Docx,
+        Content::Continuous(vec![Block::new(BlockKind::Paragraph("Report".into()))]),
+    );
+    fake.returns(file.clone(), "# Report")
+        .returns_document(file.clone(), document.clone());
+    assert_eq!(fake.file(MISSING).document().await.unwrap(), document);
+    fake.assert_extracted(file.clone().document());
+    assert!(
+        failure(|| {
+            fake.assert_extracted(file.clone());
+        })
+        .contains("output")
+    );
+    app.get("/report").await.assert_ok().assert_see("Report");
+    fake.assert_extracted(file)
+        .assert_extracted_count(2)
+        .assert_all_extracted();
+}
 
 /// A fake-only installation: the provider and its default configuration,
 /// whose default `anydoc` driver may not even be compiled in.
@@ -292,6 +316,69 @@ async fn an_undeclared_driver_is_unknown_as_it_would_be_in_production(app: Appli
 }
 
 #[laravel::test(app = create)]
+async fn document_support_is_restricted_per_driver_and_format(app: Application) {
+    use InputFormat::{Docx, Pdf};
+    let fake = app.resolve::<PaperMux>().await;
+    fake.supporting([Docx, Pdf])
+        .supporting_documents([Docx])
+        .with_document_driver("scanner", [Docx, Pdf], [Pdf]);
+    let pdf = ExpectedExtraction::disk("missing", "report.pdf");
+    let scan = pdf.clone().driver("scanner").document();
+    let document = Document::new(
+        Pdf,
+        Content::Paginated(vec![Page {
+            number: 1,
+            blocks: vec![Block::new(BlockKind::Text("First page".into()))],
+        }]),
+    );
+    fake.fails(
+        scan.clone(),
+        PaperMuxError::NeedsOcr {
+            pages: vec![1],
+            page_count: 1,
+        },
+    )
+    .returns_document(scan.clone(), document.clone());
+    assert!(fake.supports(Pdf, Capability::Markdown));
+    assert!(!fake.supports(Pdf, Capability::Document));
+    assert!(fake.supports(Docx, Capability::Document));
+    assert!(
+        fake.driver_supports("scanner", Pdf, Capability::Document)
+            .unwrap()
+    );
+    assert!(
+        !fake
+            .driver_supports("scanner", Docx, Capability::Document)
+            .unwrap()
+    );
+    fake.assert_nothing_extracted();
+    let request = || fake.disk("missing", "report.pdf");
+    assert!(matches!(
+        request().document().await,
+        Err(PaperMuxError::UnsupportedCapability)
+    ));
+    assert!(matches!(
+        fake.file("missing.csv").document().await,
+        Err(PaperMuxError::UnsupportedFormat)
+    ));
+    assert!(matches!(
+        fake.file(MISSING).driver("scanner").document().await,
+        Err(PaperMuxError::UnsupportedCapability)
+    ));
+    assert!(
+        matches!(request().driver("scanner").document().await, Err(PaperMuxError::NeedsOcr { pages, page_count: 1 }) if pages == [1])
+    );
+    assert_eq!(
+        request().driver("scanner").document().await.unwrap(),
+        document
+    );
+    fake.assert_extracted(pdf.document())
+        .assert_extracted(scan)
+        .assert_extracted_count(5)
+        .assert_all_extracted();
+}
+
+#[laravel::test(app = create)]
 async fn discovery_follows_the_configured_capabilities(app: Application) {
     let papermux = app.swap(PaperMux::fake());
     papermux
@@ -466,6 +553,8 @@ async fn options_and_limits_are_part_of_the_expected_request(app: Application) {
 
 /// Synthetic secrets: none may appear in any diagnostic.
 const SECRETS: &[&str] = &[
+    "private-block-text",
+    "private-document-title",
     "sk_live_51HSECRET",
     "tenant-acme",
     "CONFIDENTIAL-DOCUMENT-MARKER",
@@ -509,6 +598,51 @@ async fn unexpected(extraction: papermux_laravel::Extraction) -> String {
         .await
         .expect_err("the extraction fails the test");
     panic_text(error.into_panic())
+}
+
+#[laravel::test]
+async fn wrong_outputs_fail_without_consuming_responses_or_exposing_values() {
+    let fake = PaperMux::fake();
+    let bytes = b"CONFIDENTIAL-DOCUMENT-MARKER";
+    let expected = ExpectedExtraction::bytes(bytes, InputFormat::Csv).options(secret_options());
+    let mut document = Document::new(
+        InputFormat::Csv,
+        Content::Continuous(vec![Block::new(BlockKind::Text(
+            "private-block-text".into(),
+        ))]),
+    );
+    document.title = Some("private-document-title".into());
+    fake.returns_document(expected.clone(), document.clone());
+    let request = || {
+        fake.bytes(bytes, InputFormat::Csv)
+            .options(secret_options())
+    };
+    assert_secret_free(&format!(
+        "{fake:?} {expected:?} {:?} {document:?}",
+        request()
+    ));
+    let message = unexpected(request()).await;
+    assert!(message.contains("output (expected Document, got Markdown)"));
+    assert_secret_free(&message);
+    assert_secret_free(&failure(|| {
+        fake.assert_extracted(expected.clone().document());
+    }));
+    assert_secret_free(&failure(|| {
+        fake.assert_all_extracted();
+    }));
+    assert_eq!(request().document().await.unwrap(), document);
+
+    fake.returns(expected.clone(), "# Board minutes");
+    let error = tokio::spawn(request().document()).await.unwrap_err();
+    let message = panic_text(error.into_panic());
+    assert_secret_free(&message);
+    assert!(message.contains("output (expected Markdown, got Document)"));
+    assert!(message.contains(".returns_document("));
+    assert_eq!(request().markdown().await.unwrap(), "# Board minutes");
+    fake.assert_extracted_count(4);
+    let dropped = failure(move || drop(fake));
+    assert_secret_free(&dropped);
+    assert!(dropped.contains("2 unexpected extractions"));
 }
 
 #[laravel::test]

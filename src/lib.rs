@@ -617,9 +617,12 @@
 //!
 //! The fake is strict:
 //!
-//! - Each [`returns`](PaperMux::returns) or [`fails`](PaperMux::fails)
+//! - Each [`returns`](PaperMux::returns), [`returns_document`](PaperMux::returns_document) or [`fails`](PaperMux::fails)
 //!   answers one extraction that matches its [`ExpectedExtraction`] exactly:
-//!   source, driver, format hint, input size limit and options.
+//!   capability, source, driver, format hint, input size limit and options.
+//!   Use `returns_document(expected, document)` for structured results and
+//!   `expected.document()` for structured failures and assertions. Other
+//!   expectations default to Markdown.
 //! - An extraction that matches nothing programmed panics, explaining how it
 //!   differs from what is programmed. It never returns empty Markdown.
 //! - [`assert_all_extracted`](PaperMux::assert_all_extracted) fails if a
@@ -634,7 +637,11 @@
 //! [`PaperMuxError::InvalidInput`]. Configure capabilities with
 //! [`supporting`](PaperMux::supporting) and
 //! [`with_driver`](PaperMux::with_driver). Discovery answers from them and
-//! is never recorded.
+//! is never recorded. The default fake offers both operations; limit structured
+//! support with [`supporting_documents`](PaperMux::supporting_documents).
+//! Use [`with_document_driver`](PaperMux::with_document_driver) instead of
+//! `with_driver` for a named driver that also offers structured extraction.
+//! A supported format without that operation yields [`PaperMuxError::UnsupportedCapability`].
 //!
 //! A fake has no drivers or configuration of its own, so three things differ
 //! from a real service:
@@ -645,7 +652,7 @@
 //! - Its input size limit is [`PaperMux::DEFAULT_INPUT_SIZE_LIMIT`], not the
 //!   application's configured limit.
 //! - It knows a driver by name only once
-//!   [`with_driver`](PaperMux::with_driver) declares it. That includes an
+//!   `with_driver` or `with_document_driver` declares it. That includes an
 //!   application's default driver when an extraction names it explicitly,
 //!   which the fake records as a named driver, not the default.
 //!

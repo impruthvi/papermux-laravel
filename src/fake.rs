@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::extraction::Service;
 use crate::options::ExtractionOptions;
 use crate::source::Source;
-use crate::{Capability, InputFormat, PaperMux, PaperMuxError};
+use crate::{Capability, Document, InputFormat, PaperMux, PaperMuxError};
 
 /// An extraction as an application requests it from a fake [`PaperMux`].
 pub(crate) struct Request {
+    pub(crate) output: Capability,
     pub(crate) source: Source,
     pub(crate) driver: Option<String>,
     pub(crate) format: Option<InputFormat>,
@@ -73,7 +74,7 @@ impl From<&Source> for Described {
 /// extraction that leaves it out too: without [`driver`](Self::driver), only
 /// an extraction with the default driver matches; without
 /// [`options`](Self::options), only one without options. The requested
-/// output is Markdown.
+/// output defaults to Markdown; use [`document`](Self::document) for structured output.
 ///
 /// Its `Debug` output shows the source's kind and the settings, never the
 /// source's location or contents or the options' values.
@@ -175,6 +176,13 @@ impl ExpectedExtraction {
             type_name: std::any::type_name::<O>(),
             matches: Arc::new(move |actual| actual.get::<O>() == Some(&options)),
         });
+        self
+    }
+
+    /// Expects structured output for assertions and [`PaperMux::fails`].
+    /// [`PaperMux::returns_document`] selects this automatically.
+    pub fn document(mut self) -> Self {
+        self.output = Capability::Document;
         self
     }
 
@@ -371,13 +379,18 @@ impl From<&Request> for Recorded {
             format: request.format,
             input_size_limit: request.input_size_limit,
             options: request.options.clone(),
-            output: Capability::Markdown,
+            output: request.output,
         }
     }
 }
 
 /// What a fake answers one expected extraction with.
-type Outcome = Result<String, PaperMuxError>;
+type Outcome = Result<Response, PaperMuxError>;
+
+enum Response {
+    Markdown(String),
+    Document(Document),
+}
 
 /// A fake's programmed extractions and every request it received.
 pub(crate) struct Fake {
@@ -392,16 +405,48 @@ struct State {
     recorded: Vec<Recorded>,
     /// How many requests matched no programmed extraction.
     unexpected: usize,
-    /// The formats the default driver supports, or `None` for every format.
-    default_formats: Option<Vec<InputFormat>>,
+    default_formats: Formats,
     /// The named drivers a test declared, with the formats each supports.
-    drivers: Vec<(String, Vec<InputFormat>)>,
+    drivers: Vec<(String, Formats)>,
+}
+
+#[derive(Default)]
+struct Formats {
+    supported: Option<Vec<InputFormat>>,
+    documents: Option<Vec<InputFormat>>,
+}
+
+impl Formats {
+    fn check(&self, format: InputFormat, output: Capability) -> Result<(), PaperMuxError> {
+        if self
+            .supported
+            .as_ref()
+            .is_some_and(|formats| !formats.contains(&format))
+        {
+            return Err(PaperMuxError::UnsupportedFormat);
+        }
+        if output == Capability::Document
+            && self
+                .documents
+                .as_ref()
+                .is_some_and(|formats| !formats.contains(&format))
+        {
+            return Err(PaperMuxError::UnsupportedCapability);
+        }
+        Ok(())
+    }
 }
 
 impl State {
     /// Lists the programmed extractions still waiting, with how each
     /// differs from `request`, or says there are none.
     fn pending_against(&self, request: &Recorded) -> String {
+        let program = match request.output {
+            Capability::Markdown => "`.returns(..)` or `.fails(..)`",
+            Capability::Document => {
+                "`.returns_document(..)` or `.fails(expected.document(), error)`"
+            }
+        };
         let pending: Vec<String> = self
             .pending()
             .enumerate()
@@ -415,13 +460,11 @@ impl State {
             })
             .collect();
         if pending.is_empty() {
-            return "No extractions are programmed: answer it with `.returns(..)` or \
-                    `.fails(..)` on the fake."
-                .to_owned();
+            return format!("No extractions are programmed: answer it with {program} on the fake.");
         }
         format!(
             "None of the programmed extractions still waiting matches it:\n{}\n\
-             Program it with `.returns(..)` or `.fails(..)` on the fake, or fix the request.",
+             Program it with {program} on the fake, or fix the request.",
             pending.join("\n")
         )
     }
@@ -483,18 +526,15 @@ impl State {
             .map(|(expected, _)| expected)
     }
 
-    /// The formats the default or named driver supports, `None` meaning
-    /// every format. An undeclared name is unknown, as an unregistered one
-    /// is in a real application.
-    fn formats(&self, driver: Option<&str>) -> Result<Option<&[InputFormat]>, PaperMuxError> {
+    fn formats(&self, driver: Option<&str>) -> Result<&Formats, PaperMuxError> {
         match driver {
-            None => Ok(self.default_formats.as_deref()),
+            None => Ok(&self.default_formats),
             Some(name) => self
                 .drivers
                 .iter()
                 .rev()
                 .find(|(declared, _)| declared == name)
-                .map(|(_, formats)| Some(formats.as_slice()))
+                .map(|(_, formats)| formats)
                 .ok_or(PaperMuxError::UnknownDriver),
         }
     }
@@ -507,11 +547,7 @@ impl State {
         format: InputFormat,
         capability: Capability,
     ) -> Result<bool, PaperMuxError> {
-        let formats = self.formats(driver)?;
-        Ok(match capability {
-            Capability::Markdown => formats.is_none_or(|formats| formats.contains(&format)),
-            Capability::Document => false,
-        })
+        Ok(self.formats(driver)?.check(format, capability).is_ok())
     }
 
     /// Rejects the request as a real service would before reading its
@@ -520,13 +556,9 @@ impl State {
     /// consulted.
     fn check(&self, request: &Request) -> Result<(), PaperMuxError> {
         let driver = request.driver.as_deref();
-        self.formats(driver)?;
+        let formats = self.formats(driver)?;
         let format = request.source.format(request.format)?;
-        if self.supports(driver, format, Capability::Markdown)? {
-            Ok(())
-        } else {
-            Err(PaperMuxError::UnsupportedFormat)
-        }
+        formats.check(format, request.output)
     }
 }
 
@@ -546,12 +578,21 @@ impl Fake {
         self.state().supports(driver, format, capability)
     }
 
-    pub(crate) fn document(&self, request: Request) -> Result<crate::Document, PaperMuxError> {
-        self.state().check(&request)?;
-        Err(PaperMuxError::UnsupportedCapability)
+    pub(crate) fn document(&self, request: Request) -> Result<Document, PaperMuxError> {
+        match self.answer(request)? {
+            Response::Document(document) => Ok(document),
+            Response::Markdown(_) => unreachable!("matched a different capability"),
+        }
     }
 
-    pub(crate) fn markdown(&self, request: Request) -> Outcome {
+    pub(crate) fn markdown(&self, request: Request) -> Result<String, PaperMuxError> {
+        match self.answer(request)? {
+            Response::Markdown(markdown) => Ok(markdown),
+            Response::Document(_) => unreachable!("matched a different capability"),
+        }
+    }
+
+    fn answer(&self, request: Request) -> Outcome {
         let recorded = Recorded::from(&request);
         let mut state = self.state();
         if let Err(rejection) = state.check(&request) {
@@ -623,10 +664,10 @@ impl PaperMux {
     /// Everything that injects [`PaperMux`] afterwards gets the fake. It never
     /// reads a source, resolves a disk or calls a driver. Its default driver
     /// supports every format and it has no named drivers until
-    /// [`with_driver`](Self::with_driver) declares them. Nothing is
+    /// [`with_driver`](Self::with_driver) or [`with_document_driver`](Self::with_document_driver) declares them. Nothing is
     /// programmed, so every extraction that passes the checks a real service
     /// makes before reading is unexpected until
-    /// [`returns`](Self::returns) or [`fails`](Self::fails) programs it. See
+    /// [`returns`](Self::returns), [`returns_document`](Self::returns_document) or [`fails`](Self::fails) programs it. See
     /// [Testing](crate#testing).
     ///
     /// Programming and assertion methods work only on a fake, and panic on the
@@ -646,9 +687,23 @@ impl PaperMux {
     /// makes.
     #[track_caller]
     pub fn returns(&self, expected: ExpectedExtraction, markdown: impl Into<String>) -> &Self {
+        assert!(
+            expected.output == Capability::Markdown,
+            "use `returns_document` for a document expectation"
+        );
         self.fake_state()
             .programmed
-            .push((expected, Some(Ok(markdown.into()))));
+            .push((expected, Some(Ok(Response::Markdown(markdown.into())))));
+        self
+    }
+
+    /// Answers one structured extraction with `document`, selecting the
+    /// document capability even when `expected` omits it.
+    #[track_caller]
+    pub fn returns_document(&self, expected: ExpectedExtraction, document: Document) -> &Self {
+        self.fake_state()
+            .programmed
+            .push((expected.document(), Some(Ok(Response::Document(document)))));
         self
     }
 
@@ -666,7 +721,7 @@ impl PaperMux {
         self
     }
 
-    /// Limits the default driver to extracting Markdown from `formats`.
+    /// Limits the default driver to `formats` for both operations.
     /// Without it, the default driver supports every format.
     ///
     /// [`supports`](Self::supports) answers from it, and an extraction in
@@ -676,11 +731,19 @@ impl PaperMux {
     /// recorded.
     #[track_caller]
     pub fn supporting(&self, formats: impl IntoIterator<Item = InputFormat>) -> &Self {
-        self.fake_state().default_formats = Some(formats.into_iter().collect());
+        self.fake_state().default_formats.supported = Some(formats.into_iter().collect());
         self
     }
 
-    /// Declares a named driver that extracts Markdown from `formats`, so
+    /// Limits structured output to a subset of the default driver's formats.
+    /// By default all supported formats offer both operations. Pass `[]` for Markdown only.
+    #[track_caller]
+    pub fn supporting_documents(&self, formats: impl IntoIterator<Item = InputFormat>) -> &Self {
+        self.fake_state().default_formats.documents = Some(formats.into_iter().collect());
+        self
+    }
+
+    /// Declares a named driver that extracts only Markdown from `formats`, so
     /// extractions can select it with
     /// [`Extraction::driver`](crate::Extraction::driver) and
     /// [`driver_supports`](Self::driver_supports) can describe it.
@@ -694,9 +757,25 @@ impl PaperMux {
         name: impl Into<String>,
         formats: impl IntoIterator<Item = InputFormat>,
     ) -> &Self {
-        self.fake_state()
-            .drivers
-            .push((name.into(), formats.into_iter().collect()));
+        self.with_document_driver(name, formats, [])
+    }
+
+    /// Declares a named driver supporting `formats` for Markdown and the
+    /// subset also listed in `documents` for structured extraction.
+    #[track_caller]
+    pub fn with_document_driver(
+        &self,
+        name: impl Into<String>,
+        formats: impl IntoIterator<Item = InputFormat>,
+        documents: impl IntoIterator<Item = InputFormat>,
+    ) -> &Self {
+        self.fake_state().drivers.push((
+            name.into(),
+            Formats {
+                supported: Some(formats.into_iter().collect()),
+                documents: Some(documents.into_iter().collect()),
+            },
+        ));
         self
     }
 

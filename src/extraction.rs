@@ -508,6 +508,7 @@ impl Extraction {
                 return answer(
                     &fake,
                     Request {
+                        output: capability,
                         source: self.source,
                         driver,
                         format: self.format,
