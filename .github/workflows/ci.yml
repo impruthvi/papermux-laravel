@@ -82,6 +82,8 @@ jobs:
         run: |
           cargo build --no-default-features --features anydoc --locked
           cargo test --no-default-features --features anydoc --locked
+          cargo build --no-default-features --features liteparse --locked
+          cargo test --no-default-features --features liteparse --locked
           cargo build --all-features --locked
           cargo test --all-features --locked
 
@@ -91,6 +93,7 @@ jobs:
           cargo fmt --all --check
           cargo clippy --all-targets --locked -- -D warnings
           cargo clippy --all-targets --no-default-features --locked -- -D warnings
+          cargo clippy --all-targets --no-default-features --features liteparse --locked -- -D warnings
           cargo clippy --all-targets --all-features --locked -- -D warnings
 
       - name: Documentation

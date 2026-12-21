@@ -10,7 +10,11 @@ esac
 # Keep the explicit feature combinations in ci.yml exhaustive.
 cargo metadata --locked --offline --no-deps --format-version 1 | jq -e '
   .packages[0] |
-  if .features != {"default": ["anydoc"], "anydoc": ["dep:anydoc"]} then
+  if .features != {
+    "default": ["anydoc"],
+    "anydoc": ["dep:anydoc"],
+    "liteparse": ["dep:liteparse", "dep:liteparse-pdfium"]
+  } then
     error("Update the CI feature combinations for the changed Cargo features")
   elif [.dependencies[] | select(.name == "laravel-rust") | [.req, .uses_default_features]]
        != [["^0.4.0", false]] then
@@ -27,8 +31,14 @@ check_graph() {
       INDEX(.resolve.nodes[]; .id) as $nodes |
       [.packages[] | select($nodes[.id] != null)] as $active |
       [$active[] | select(.name == "laravel-rust")] as $laravel |
-      if any($active[]; .name == "anydoc") != ($mode == "default") then
+      ($mode == "liteparse" or $mode == "both") as $liteparse |
+      if any($active[]; .name == "anydoc") != ($mode == "default" or $mode == "both") then
         error("Unexpected AnyDoc dependency graph for \($mode)")
+      elif any(["liteparse", "liteparse-pdfium", "liteparse-pdfium-sys"][];
+               . as $name | any($active[]; .name == $name) != $liteparse) then
+        error("Unexpected LiteParse or PDFium dependency graph for \($mode)")
+      elif any($active[]; .name == "liteparse" and ($nodes[.id].features | length) != 0) then
+        error("Unexpected upstream LiteParse features for \($mode)")
       elif ($laravel | length) != 1 then
         error("Expected exactly one Laravel Rust version")
       else
@@ -46,3 +56,5 @@ check_graph() {
 rustc --version
 check_graph default
 check_graph custom --no-default-features
+check_graph liteparse --no-default-features --features liteparse
+check_graph both --all-features
