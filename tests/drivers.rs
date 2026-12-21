@@ -374,21 +374,21 @@ async fn a_duplicate_driver_name_stops_the_application_from_booting() {
 
 #[laravel::test]
 async fn a_built_in_driver_name_cannot_be_registered() {
-    let calls = Calls::default();
-    let builder = configure(&calls).with_services(move |app| {
-        app.papermux_drivers()
-            .add("anydoc", recording("impostor", &calls));
-    });
+    for name in ["anydoc", "liteparse"] {
+        let calls = Calls::default();
+        let builder = configure(&calls).with_services(move |app| {
+            app.papermux_drivers()
+                .add(name, recording("impostor", &calls));
+        });
 
-    let (problem, message) = boot_problem(builder).await;
+        let (problem, message) = boot_problem(builder).await;
 
-    assert_eq!(
-        problem,
-        ConfigurationProblem::ReservedDriverName {
-            name: "anydoc".into()
-        }
-    );
-    assert!(message.contains("reserved"), "{message}");
+        assert_eq!(
+            problem,
+            ConfigurationProblem::ReservedDriverName { name: name.into() }
+        );
+        assert!(message.contains("reserved"), "{message}");
+    }
 }
 
 #[laravel::test]

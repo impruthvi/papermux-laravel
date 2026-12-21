@@ -21,23 +21,38 @@ use crate::{
 pub(crate) struct BuiltIn {
     pub name: &'static str,
     factory: Option<fn(String) -> Registered>,
+    pub readiness: Option<fn() -> Result<(), PaperMuxError>>,
     pub slots: fn(&PaperMuxConfig) -> u32,
-    pub slots_env: &'static str,
-    pub slots_field: &'static str,
+    pub slots_setting: Option<(&'static str, &'static str)>,
 }
 
 pub(crate) const DEFAULT_DRIVER: BuiltIn = BuiltIn {
     name: "anydoc",
+    readiness: None,
     #[cfg(feature = "anydoc")]
     factory: Some(|name| Registered::with_documents(name, crate::anydoc::AnyDoc)),
     #[cfg(not(feature = "anydoc"))]
     factory: None,
     slots: |config| config.anydoc_slots,
-    slots_env: "PAPERMUX_ANYDOC_SLOTS",
-    slots_field: "anydoc_slots",
+    slots_setting: Some(("PAPERMUX_ANYDOC_SLOTS", "anydoc_slots")),
 };
 
-pub(crate) const BUILT_INS: &[BuiltIn] = &[DEFAULT_DRIVER];
+pub(crate) const BUILT_INS: &[BuiltIn] = &[
+    DEFAULT_DRIVER,
+    BuiltIn {
+        name: "liteparse",
+        #[cfg(feature = "liteparse")]
+        readiness: Some(crate::liteparse::ensure_ready),
+        #[cfg(not(feature = "liteparse"))]
+        readiness: None,
+        #[cfg(feature = "liteparse")]
+        factory: Some(|name| Registered::markdown_only(name, crate::liteparse::LiteParse)),
+        #[cfg(not(feature = "liteparse"))]
+        factory: None,
+        slots: |_| 1,
+        slots_setting: None,
+    },
+];
 
 pub(crate) fn built_in(name: &str) -> Option<&'static BuiltIn> {
     BUILT_INS.iter().find(|policy| policy.name == name)
@@ -417,6 +432,14 @@ pub(crate) struct Registered {
 }
 
 impl Registered {
+    fn markdown_only(name: String, driver: impl Driver) -> Self {
+        Self {
+            name,
+            driver: Arc::new(driver),
+            documents: None,
+        }
+    }
+
     fn with_documents(name: String, driver: impl DocumentDriver) -> Self {
         let driver = Arc::new(driver);
         Self {
@@ -579,11 +602,7 @@ impl Drivers {
     /// starting with a letter or digit. Built-in names such as `anydoc` are
     /// reserved.
     pub fn add(&mut self, name: impl Into<String>, driver: impl Driver) -> &mut Self {
-        self.register(Registered {
-            name: name.into(),
-            driver: Arc::new(driver),
-            documents: None,
-        })
+        self.register(Registered::markdown_only(name.into(), driver))
     }
 
     /// Register one instance for both Markdown and structured extraction.

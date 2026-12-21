@@ -27,6 +27,8 @@ impl ServiceProvider for PaperMuxServiceProvider {
     /// Builds the service, so every registration and the completed
     /// configuration are checked before the application serves anything.
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
-        app.resolve::<PaperMux>().await.map(drop)
+        let service = app.resolve::<PaperMux>().await?;
+        service.check_default_readiness().await?;
+        Ok(())
     }
 }

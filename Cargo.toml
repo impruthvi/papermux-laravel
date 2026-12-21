@@ -20,9 +20,12 @@ name = "papermux_laravel"
 [features]
 default = ["anydoc"]
 anydoc = ["dep:anydoc"]
+liteparse = ["dep:liteparse", "dep:liteparse-pdfium"]
 
 [dependencies]
 anydoc = { version = "0.2.5", optional = true }
+liteparse = { version = "=2.26.0", optional = true, default-features = false }
+liteparse-pdfium = { version = "=1.19.0", optional = true, default-features = false }
 laravel-rust = { version = "0.4.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"

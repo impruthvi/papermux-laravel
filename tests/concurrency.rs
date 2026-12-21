@@ -475,7 +475,7 @@ async fn zero_anydoc_slots_stop_the_application_from_booting() {
 
 #[laravel::test]
 async fn slots_for_a_driver_that_is_not_registered_stop_the_application_from_booting() {
-    for name in ["gates", "anydoc"] {
+    for name in ["gates", "anydoc", "liteparse"] {
         let (problem, message) = boot_problem(slots(name, 987654321)).await;
 
         assert_eq!(
@@ -488,6 +488,8 @@ async fn slots_for_a_driver_that_is_not_registered_stop_the_application_from_boo
         assert!(!message.contains("987654321"), "{message}");
         if name == "anydoc" {
             assert!(message.contains("PAPERMUX_ANYDOC_SLOTS"), "{message}");
+        } else if name == "liteparse" {
+            assert!(message.contains("fixed"), "{message}");
         }
     }
 }

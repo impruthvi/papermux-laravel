@@ -98,10 +98,18 @@ pub enum PaperMuxError {
         page_count: u32,
     },
 
-    /// The selected driver is a built-in driver whose Cargo feature is not
-    /// enabled, such as `anydoc` in a build without default features. Nothing
-    /// is read. PaperMux never substitutes another driver.
-    #[error("The extraction driver is not available in this build.")]
+    /// The built-in driver is disabled or its native dependency is unavailable.
+    /// PaperMux never substitutes another driver.
+    #[cfg_attr(
+        not(feature = "liteparse"),
+        error("The extraction driver is not available in this build.")
+    )]
+    #[cfg_attr(
+        feature = "liteparse",
+        error(
+            "The extraction driver is unavailable. Check its Cargo feature. For LiteParse, install target-matched PDFium beside the executable or set PDFIUM_LIB_PATH to its directory."
+        )
+    )]
     #[status(503)]
     DriverUnavailable,
 
@@ -340,12 +348,15 @@ impl fmt::Display for ConfigurationProblem {
             Self::InvalidSlots { driver } => write!(
                 f,
                 "the `{driver}` driver's extraction slots ({}) must be at least 1",
-                built_in(driver).map_or("`driver_slots`", |policy| policy.slots_env)
+                built_in(driver).and_then(|policy| policy.slots_setting).map_or("`driver_slots`", |(env, _)| env)
             ),
             Self::UnknownSlotsDriver { name } => {
                 write!(f, "extraction slots are configured for `{name}` in `driver_slots`")?;
                 match built_in(name) {
-                    Some(policy) => write!(f, "; set {} (`{}`) instead", policy.slots_env, policy.slots_field),
+                    Some(policy) => match policy.slots_setting {
+                        Some((env, field)) => write!(f, "; set {env} (`{field}`) instead"),
+                        None => f.write_str("; this driver has fixed capacity, remove the override"),
+                    },
                     None => f.write_str(", which is not a registered custom driver"),
                 }
             }

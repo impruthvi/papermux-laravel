@@ -32,6 +32,58 @@ struct Call {
     options: String,
 }
 
+#[laravel::test]
+async fn liteparse_offers_only_pdf_markdown_when_compiled() {
+    let service = configure(&Calls::default())
+        .create()
+        .resolve::<PaperMux>()
+        .await;
+    let pdf = service.driver_supports("liteparse", InputFormat::Pdf, Capability::Markdown);
+    if cfg!(feature = "liteparse") {
+        assert!(matches!(pdf, Ok(true)), "{pdf:?}");
+        assert!(matches!(
+            service.driver_supports("liteparse", InputFormat::Pdf, Capability::Document),
+            Ok(false)
+        ));
+        assert!(matches!(
+            service
+                .disk("absent", "crew.docx")
+                .driver("liteparse")
+                .markdown()
+                .await,
+            Err(PaperMuxError::UnsupportedFormat)
+        ));
+    } else {
+        assert!(matches!(pdf, Err(PaperMuxError::DriverUnavailable)));
+    }
+}
+
+#[cfg(feature = "liteparse")]
+#[laravel::test]
+async fn a_pdf_marker_in_other_content_cannot_trigger_conversion() {
+    let service = configure(&Calls::default())
+        .create()
+        .resolve::<PaperMux>()
+        .await;
+    let result = service
+        .bytes(
+            b"{\\rtf1 text mentioning %PDF-1.7}".to_vec(),
+            InputFormat::Pdf,
+        )
+        .driver("liteparse")
+        .markdown()
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(PaperMuxError::InvalidInput {
+                reason: papermux_laravel::InvalidInputReason::FormatMismatch
+            })
+        ),
+        "{result:?}"
+    );
+}
+
 /// Every parser invocation in one application, in order.
 #[derive(Clone, Default)]
 struct Calls(Arc<Mutex<Vec<Call>>>);

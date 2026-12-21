@@ -64,6 +64,17 @@ impl fmt::Debug for PaperMux {
 }
 
 impl PaperMux {
+    pub(crate) async fn check_default_readiness(&self) -> Result<(), PaperMuxError> {
+        if let Service::Real { default_driver, .. } = &self.service
+            && let Some(check) = built_in(default_driver.name()).and_then(|policy| policy.readiness)
+        {
+            return spawn_blocking(check)
+                .await
+                .map_err(|_| PaperMuxError::DriverUnavailable)?;
+        }
+        Ok(())
+    }
+
     /// The application's default input size limit: 25 MiB of source bytes.
     ///
     /// This is a limit on input, not a memory budget: it does not bound

@@ -700,6 +700,8 @@ mod error;
 mod extraction;
 mod fake;
 mod format;
+#[cfg(feature = "liteparse")]
+mod liteparse;
 mod options;
 mod pool;
 mod provider;
