@@ -434,6 +434,14 @@
 //! # }
 //! ```
 //!
+//! LiteParse cannot tell a scanned PDF from a blank one. When it processes
+//! every page and finds no text, extraction fails with
+//! [`PaperMuxError::NoExtractableText`], which does not mean that OCR is
+//! required. If any page has text, the Markdown contains that text and the
+//! empty pages add nothing. A page that cannot be processed, or a PDF beyond
+//! the engine's limit of 1,000 pages, fails with
+//! [`PaperMuxError::ExtractionFailed`] instead of returning partial Markdown.
+//!
 //! # Deadlines
 //!
 //! The first poll of [`Extraction::markdown`] starts one monotonic deadline.

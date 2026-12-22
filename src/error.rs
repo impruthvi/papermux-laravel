@@ -98,6 +98,16 @@ pub enum PaperMuxError {
         page_count: u32,
     },
 
+    /// The engine processed every page of a PDF and found no meaningful text.
+    ///
+    /// The document may be blank or scanned: the engine cannot tell which, so
+    /// this never means that OCR is required and names no pages. PaperMux
+    /// does not retry, switch drivers or run OCR in response. An engine that
+    /// identifies pages needing OCR reports [`NeedsOcr`](Self::NeedsOcr).
+    #[error("The document has no extractable text.")]
+    #[status(422)]
+    NoExtractableText,
+
     /// The built-in driver is disabled or its native dependency is unavailable.
     /// PaperMux never substitutes another driver.
     #[cfg_attr(
@@ -125,9 +135,10 @@ pub enum PaperMuxError {
         problem: ConfigurationProblem,
     },
 
-    /// The engine could not extract the document for another reason, such as
-    /// one of its safety limits or a PDF without text that it does not report
-    /// as needing OCR.
+    /// The engine could not extract the whole document for another reason,
+    /// such as one of its safety limits, a page that failed or was skipped,
+    /// or a PDF for which AnyDoc reports neither text nor pages needing OCR.
+    /// Partial output is never returned in its place.
     #[error("The document could not be extracted.")]
     #[status(422)]
     ExtractionFailed,
