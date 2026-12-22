@@ -15,6 +15,7 @@ The MIT license covers original project work, not third-party resources.
 | `signal-drill.{pptx,ppt,odp}` | `sources/signal-drill.fodp` | LibreOffice; the PPT was repacked without its `SummaryInformation` thumbnail stream, which LibreOffice always writes and which held over 90% of the file |
 | `lighthouse-almanac.epub` | `sources/lighthouse-almanac.py` | `python3 sources/lighthouse-almanac.py lighthouse-almanac.epub` |
 | `berth-manifest.csv` | — | Written by hand |
+| `sealed-log.pdf` | `sources/sealed-log.py` | Python standard library; needs a password to open (`python3 sources/sealed-log.py sealed-log.pdf`) |
 | `scanned-permit.pdf` | — | ImageMagick: text rendered to an image, saved as an image-only PDF |
 
 LibreOffice ran headless with a fresh profile and thumbnails disabled, for
