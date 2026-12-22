@@ -51,9 +51,12 @@ jobs:
         if: matrix.framework == 'latest-0.4'
         run: cargo update -p laravel-rust
 
+      # PDFium's build script downloads the library outside `target`, and a
+      # cached build does not run it again, so both must be cached together.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.framework }}
+          key: ${{ matrix.framework }}-pdfium
+          cache-directories: ~/.cache/pdfium-rs
 
       - name: Prepare dependencies
         run: |
