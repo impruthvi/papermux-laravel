@@ -442,6 +442,12 @@
 //! the engine's limit of 1,000 pages, fails with
 //! [`PaperMuxError::ExtractionFailed`] instead of returning partial Markdown.
 //!
+//! [`Extraction::document`] follows the same rules, but keeps the empty pages
+//! of a PDF that has text, so every [`Page`] has its original number. It
+//! returns LiteParse's own layout: headings, table headers and reading order
+//! are inferred from the page, and a cell that spans rows is not recognized.
+//! A block without a reliable position has no [`BoundingBox`].
+//!
 //! # Deadlines
 //!
 //! The first poll of [`Extraction::markdown`] starts one monotonic deadline.

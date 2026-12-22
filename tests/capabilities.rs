@@ -33,7 +33,7 @@ struct Call {
 }
 
 #[laravel::test]
-async fn liteparse_offers_only_pdf_markdown_when_compiled() {
+async fn liteparse_offers_only_pdfs_when_compiled() {
     let service = configure(&Calls::default())
         .create()
         .resolve::<PaperMux>()
@@ -43,7 +43,19 @@ async fn liteparse_offers_only_pdf_markdown_when_compiled() {
         assert!(matches!(pdf, Ok(true)), "{pdf:?}");
         assert!(matches!(
             service.driver_supports("liteparse", InputFormat::Pdf, Capability::Document),
+            Ok(true)
+        ));
+        assert!(matches!(
+            service.driver_supports("liteparse", InputFormat::Docx, Capability::Document),
             Ok(false)
+        ));
+        assert!(matches!(
+            service
+                .disk("absent", "crew.docx")
+                .driver("liteparse")
+                .document()
+                .await,
+            Err(PaperMuxError::UnsupportedFormat)
         ));
         assert!(matches!(
             service
@@ -65,23 +77,28 @@ async fn a_pdf_marker_in_other_content_cannot_trigger_conversion() {
         .create()
         .resolve::<PaperMux>()
         .await;
-    let result = service
-        .bytes(
-            b"{\\rtf1 text mentioning %PDF-1.7}".to_vec(),
-            InputFormat::Pdf,
-        )
-        .driver("liteparse")
-        .markdown()
-        .await;
-    assert!(
-        matches!(
-            result,
-            Err(PaperMuxError::InvalidInput {
-                reason: papermux_laravel::InvalidInputReason::FormatMismatch
-            })
-        ),
-        "{result:?}"
-    );
+    let input = || {
+        service
+            .bytes(
+                b"{\\rtf1 text mentioning %PDF-1.7}".to_vec(),
+                InputFormat::Pdf,
+            )
+            .driver("liteparse")
+    };
+    for error in [
+        input().markdown().await.unwrap_err(),
+        input().document().await.unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                error,
+                PaperMuxError::InvalidInput {
+                    reason: papermux_laravel::InvalidInputReason::FormatMismatch
+                }
+            ),
+            "{error:?}"
+        );
+    }
 }
 
 /// Every parser invocation in one application, in order.

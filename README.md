@@ -115,7 +115,7 @@ The default driver was tested with [synthetic fixtures](tests/fixtures/README.md
 | Presentations | `Pptx`, `Ppt`, `Odp` |
 | Books and text PDFs | `Epub`, `Pdf` |
 
-For PDFs, only the text layer is extracted. `NeedsOcr` means AnyDoc flagged pages without extractable text, which can include blank pages. LiteParse instead returns `NoExtractableText` when a completely processed PDF has no text, which can mean blank or scanned, and `ExtractionFailed` when any page fails or the PDF exceeds 1,000 pages. There is no automatic fallback. CSV and RTF parsing can return partial results for damaged input. Formatting and fidelity depend on the driver and document.
+For PDFs, only the text layer is extracted. `NeedsOcr` means AnyDoc flagged pages without extractable text, which can include blank pages. LiteParse instead returns `NoExtractableText` when a completely processed PDF has no text, which can mean blank or scanned, and `ExtractionFailed` when any page fails or the PDF exceeds 1,000 pages. LiteParse also returns PDFs as structured documents with `.document()`, keeping empty pages at their original numbers. There is no automatic fallback. CSV and RTF parsing can return partial results for damaged input. Formatting and fidelity depend on the driver and document.
 
 ## Configuration
 

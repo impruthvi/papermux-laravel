@@ -46,7 +46,7 @@ pub(crate) const BUILT_INS: &[BuiltIn] = &[
         #[cfg(not(feature = "liteparse"))]
         readiness: None,
         #[cfg(feature = "liteparse")]
-        factory: Some(|name| Registered::markdown_only(name, crate::liteparse::LiteParse)),
+        factory: Some(|name| Registered::with_documents(name, crate::liteparse::LiteParse)),
         #[cfg(not(feature = "liteparse"))]
         factory: None,
         slots: |_| 1,
