@@ -62,7 +62,9 @@ pub struct PaperMuxConfig {
     /// (`PAPERMUX_MAX_WAITING`, 16 by default). Beyond this a request fails
     /// at once with
     /// [`PaperMuxError::Overloaded`](crate::PaperMuxError::Overloaded). Zero
-    /// rejects every request that finds the slots busy.
+    /// rejects every request that finds the slots busy. LiteParse has one
+    /// line per process, so requests from other applications in the process
+    /// count towards the limit; see [Capacity](crate#capacity).
     #[env("PAPERMUX_MAX_WAITING", default = PaperMux::DEFAULT_MAX_WAITING)]
     pub max_waiting: u32,
 }

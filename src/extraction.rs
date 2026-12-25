@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use crate::driver::{BUILT_INS, Registered, Unselectable, built_in};
 use crate::fake::{Fake, Request};
 use crate::options::ExtractionOptions;
-use crate::pool::Pools;
+use crate::pool::{Pools, Slot};
 use crate::source::Source;
 use crate::{
     Capability, ConfigurationProblem, Document, Drivers, Input, InputFormat, PaperMuxConfig,
@@ -37,7 +37,8 @@ pub(crate) enum Service {
         drivers: Arc<Drivers>,
         default_driver: Arc<Registered>,
         input_size_limit: u64,
-        /// Every driver's extraction capacity, shared by all clones.
+        /// Every driver's extraction capacity. All clones share it, and
+        /// every instance shares LiteParse's.
         pools: Arc<Pools>,
         timeout: Duration,
     },
@@ -550,7 +551,7 @@ impl Extraction {
 
         // Admission happens in the same poll as the checks above and the
         // first poll of the wait below, so arrival order is waiting order.
-        let ticket = pools.get(driver.name()).admit()?;
+        let ticket = pools.admit(driver.name())?;
         // While waiting, the request is only this future: dropping it leaves
         // the line and nothing of the request has been read.
         let slot = deadline.wait(ticket.slot()).await?;
@@ -560,12 +561,11 @@ impl Extraction {
         // slot stays occupied until the read and the parser end or unwind,
         // and the abandoned result is dropped.
         let (source, limit, options) = (self.source, self.input_size_limit, self.options);
-        let work = spawn(async move {
-            let _slot = slot;
+        let work = spawn(SLOT.scope(Arc::new(slot), async move {
             let input = source.read(format, limit, deadline).await?;
             deadline.check()?;
             run(driver, input.with_deadline(deadline), options).await
-        });
+        }));
         match deadline.wait(work).await? {
             Ok(result) => result,
             Err(error) => match error.try_into_panic() {
@@ -577,6 +577,11 @@ impl Extraction {
             },
         }
     }
+}
+
+tokio::task_local! {
+    /// The slot the current extraction's work owns.
+    static SLOT: Arc<Slot>;
 }
 
 /// Spawns an extraction's work as its own task, in the caller's application
@@ -601,11 +606,20 @@ where
 /// an upload or bytes and running the built-in parser need nothing from the
 /// application, so outside a context they run on Tokio's pool directly.
 /// Storage disks do need the context and are rejected before this point.
+///
+/// Within an extraction, the work shares ownership of the slot. Its thread
+/// cannot be stopped, but the task awaiting it is dropped if the runtime
+/// shuts down, and another runtime in the process may be waiting for the slot.
 pub(crate) fn spawn_blocking<F, T>(work: F) -> tokio::task::JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
+    let slot = SLOT.try_with(Arc::clone).ok();
+    let work = move || {
+        let _slot = slot;
+        work()
+    };
     match laravel::context::Context::current() {
         Some(_) => laravel::task::spawn_blocking(work),
         None => tokio::task::spawn_blocking(work),

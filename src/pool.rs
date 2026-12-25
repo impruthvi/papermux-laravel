@@ -5,51 +5,80 @@
 //! [`Ticket`]; once a slot is free the ticket becomes a [`Slot`], which the
 //! extraction's work owns until it ends. Dropping either, whether the work
 //! finished, failed, unwound or a waiting caller gave up, returns its
-//! capacity. Nothing is counted or released by hand.
+//! capacity, so nothing is released by hand.
+//!
+//! A pool belongs to one application, except a built-in driver's shared pool,
+//! which every application in the process uses. The waiting limit is always
+//! the application's own, so it is an argument of admission rather than a
+//! property of the pool: a request is admitted if the line, whoever is in
+//! it, is shorter than its own application allows. No application's limit
+//! changes another's, and which one was built first does not matter.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::PaperMuxError;
+use crate::driver::built_in;
 
-/// One driver's extraction capacity, shared by every clone of the service.
+/// One driver's extraction capacity. Clones share it.
 #[derive(Clone)]
 pub(crate) struct Pool {
-    /// Room in the pool: one permit per slot plus one per waiting place.
-    /// Taken without waiting, so a full pool rejects at once.
-    admission: Arc<Semaphore>,
+    /// The number of extraction slots.
+    size: usize,
+    /// Admitted requests, running or waiting.
+    admitted: Arc<AtomicUsize>,
     /// The extraction slots, granted to admitted requests in arrival order.
     slots: Arc<Semaphore>,
 }
 
 impl Pool {
-    pub(crate) fn new(slots: u32, waiting: u32) -> Self {
-        let slots = to_permits(slots);
+    pub(crate) fn new(slots: u32) -> Self {
+        let size = usize::try_from(slots)
+            .unwrap_or(usize::MAX)
+            .min(Semaphore::MAX_PERMITS);
         Self {
-            admission: Arc::new(Semaphore::new(slots.saturating_add(to_permits(waiting)))),
-            slots: Arc::new(Semaphore::new(slots)),
+            size,
+            admitted: Arc::new(AtomicUsize::new(0)),
+            slots: Arc::new(Semaphore::new(size)),
         }
     }
 
     /// Admits a request, or rejects it with
     /// [`Overloaded`](PaperMuxError::Overloaded) when every slot is taken and
-    /// the line is full. Never waits.
-    pub(crate) fn admit(&self) -> Result<Ticket, PaperMuxError> {
-        let admission = Arc::clone(&self.admission)
-            .try_acquire_owned()
+    /// `waiting` requests or more are in line. Never waits.
+    fn admit(&self, waiting: u32) -> Result<Ticket, PaperMuxError> {
+        let room = self
+            .size
+            .saturating_add(usize::try_from(waiting).unwrap_or(usize::MAX));
+        // Relaxed is enough: the count guards no other data, and the slots
+        // themselves are the semaphore's.
+        self.admitted
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |admitted| {
+                (admitted < room).then_some(admitted + 1)
+            })
             .map_err(|_| PaperMuxError::Overloaded)?;
         Ok(Ticket {
-            admission,
+            place: Place(Arc::clone(&self.admitted)),
             slots: Arc::clone(&self.slots),
         })
     }
 }
 
+/// One admitted request's place in a pool; dropping it makes room.
+struct Place(Arc<AtomicUsize>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// A request's place in a pool, before it has a slot.
 pub(crate) struct Ticket {
-    admission: OwnedSemaphorePermit,
+    place: Place,
     slots: Arc<Semaphore>,
 }
 
@@ -66,7 +95,7 @@ impl Ticket {
             .expect("a pool's semaphores are never closed");
         Slot {
             _slot: slot,
-            _admission: self.admission,
+            _place: self.place,
         }
     }
 }
@@ -75,35 +104,39 @@ impl Ticket {
 /// capacity; dropping it releases the slot and the place in the pool.
 pub(crate) struct Slot {
     _slot: OwnedSemaphorePermit,
-    _admission: OwnedSemaphorePermit,
+    _place: Place,
 }
 
-/// Converts a configured count to semaphore permits, capped so a slot count
-/// and a waiting count together stay within a semaphore's limit.
-fn to_permits(count: u32) -> usize {
-    usize::try_from(count)
-        .unwrap_or(usize::MAX)
-        .min(Semaphore::MAX_PERMITS / 2)
+/// Every driver's pool as one application uses them, built once at boot.
+pub(crate) struct Pools {
+    by_driver: BTreeMap<String, Pool>,
+    /// How many requests the application lets wait for each driver.
+    waiting: u32,
 }
-
-/// Every driver's pool in one application, built once at boot.
-pub(crate) struct Pools(BTreeMap<String, Pool>);
 
 impl Pools {
-    /// One pool per registered driver, each allowing `waiting` waiters.
+    /// One pool per registered driver: the process's for a built-in driver
+    /// that shares one, otherwise the application's own.
     pub(crate) fn new<'a>(drivers: impl IntoIterator<Item = (&'a str, u32)>, waiting: u32) -> Self {
-        Self(
-            drivers
+        let pool = |name, slots| match built_in(name).and_then(|policy| policy.shared_pool) {
+            Some(shared) => shared(),
+            None => Pool::new(slots),
+        };
+        Self {
+            by_driver: drivers
                 .into_iter()
-                .map(|(name, slots)| (name.to_owned(), Pool::new(slots, waiting)))
+                .map(|(name, slots)| (name.to_owned(), pool(name, slots)))
                 .collect(),
-        )
+            waiting,
+        }
     }
 
-    /// The pool of a registered driver.
-    pub(crate) fn get(&self, driver: &str) -> &Pool {
-        self.0
+    /// Admits a request to a registered driver's pool, within the
+    /// application's waiting limit; see [`Pool::admit`].
+    pub(crate) fn admit(&self, driver: &str) -> Result<Ticket, PaperMuxError> {
+        self.by_driver
             .get(driver)
             .expect("every registered driver has a pool")
+            .admit(self.waiting)
     }
 }

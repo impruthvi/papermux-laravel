@@ -2,8 +2,8 @@
 
 use laravel::testing::prelude::*;
 use papermux_laravel::{
-    Block, BlockKind, Capability, Content, Document, Extraction, InputFormat, PaperMux,
-    PaperMuxError, PaperMuxServiceProvider,
+    Block, BlockKind, Capability, Content, Document, InputFormat, PaperMux, PaperMuxError,
+    PaperMuxServiceProvider,
 };
 use serde_json::json;
 
@@ -774,65 +774,6 @@ async fn malformed_and_encrypted_pdfs_are_invalid_documents() {
     }
 }
 
-#[laravel::test]
-async fn a_late_parse_times_out_and_keeps_its_slot_until_it_ends() {
-    assert_late_parse(async |ledger| ledger.markdown().await.map(|text| assert_ledger(&text)))
-        .await;
-}
-
-#[laravel::test]
-async fn a_late_document_times_out_and_keeps_its_slot_until_it_ends() {
-    assert_late_parse(async |ledger| {
-        let document = ledger.document().await?;
-        assert_ledger_document(&document);
-        Ok(())
-    })
-    .await;
-}
-
-async fn assert_late_parse(operation: impl AsyncFn(Extraction) -> Result<(), PaperMuxError>) {
-    let app = configure("liteparse")
-        .with_env("PAPERMUX_TIMEOUT_SECONDS", "1")
-        .with_env("PAPERMUX_MAX_WAITING", "0")
-        .create();
-    app.boot().await.unwrap();
-    let service = app.resolve::<PaperMux>().await;
-    let extract = || operation(service.bytes(LEDGER, InputFormat::Pdf));
-
-    // PDFium admits one user per process, so holding it stalls the parse.
-    let (acquired, held) = std::sync::mpsc::channel();
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    let holder = std::thread::spawn(move || {
-        let _pdfium = liteparse_pdfium::Library::try_init().unwrap();
-        acquired.send(()).unwrap();
-        let _ = released.recv();
-    });
-    tokio::task::spawn_blocking(move || held.recv().unwrap())
-        .await
-        .unwrap();
-
-    let late = extract().await;
-    let rejected = extract().await;
-    drop(release);
-    holder.join().unwrap();
-
-    assert!(matches!(late, Err(PaperMuxError::Timeout)), "{late:?}");
-    assert!(
-        matches!(rejected, Err(PaperMuxError::Overloaded)),
-        "{rejected:?}"
-    );
-    // The abandoned parse ends and gives its slot back.
-    for _ in 0..500 {
-        match extract().await {
-            Err(PaperMuxError::Overloaded | PaperMuxError::Timeout) => {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            recovered => return recovered.unwrap(),
-        }
-    }
-    panic!("the slot was never released");
-}
-
 async fn assert_failed(source: Vec<u8>) {
     for error in failures(source).await {
         assert!(
@@ -975,21 +916,21 @@ async fn missing_pdfium_only_affects_explicit_liteparse_use() {
     );
 }
 
+/// These tests run in parallel and share the process's one LiteParse slot, so
+/// they wait for it however many there are and however long that takes.
+/// `liteparse_capacity.rs` covers the limits themselves.
 fn application(driver: &'static str) -> Application {
-    configure(driver).create()
-}
-
-fn configure(driver: &'static str) -> laravel::foundation::ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_env("PAPERMUX_DRIVER", driver)
         .with_env("PAPERMUX_MAX_INPUT_BYTES", "26214400")
-        .with_env("PAPERMUX_TIMEOUT_SECONDS", "60")
+        .with_env("PAPERMUX_TIMEOUT_SECONDS", "600")
         .with_env("PAPERMUX_ANYDOC_SLOTS", "2")
-        .with_env("PAPERMUX_MAX_WAITING", "16")
+        .with_env("PAPERMUX_MAX_WAITING", "1000")
         .with_providers(|providers| {
             providers.add(PaperMuxServiceProvider);
         })
+        .create()
 }
 
 #[laravel::test]

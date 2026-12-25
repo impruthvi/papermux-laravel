@@ -475,11 +475,20 @@
 //! | Driver | Slots | Setting |
 //! |---|---|---|
 //! | `anydoc` | 2 | `PAPERMUX_ANYDOC_SLOTS` ([`PaperMuxConfig::anydoc_slots`]) |
+//! | `liteparse` | 1 | None: fixed |
 //! | Each custom driver | 1 | [`PaperMuxConfig::driver_slots`], by driver name |
 //!
 //! Each driver's pool is independent, so a busy driver never holds up
 //! another. Every handler, job and command shares the application's pools,
-//! however the service is injected, resolved or cloned.
+//! however the service is injected, resolved or cloned. Markdown and
+//! structured extractions with the same driver share its slots.
+//!
+//! If a process runs several applications, each has its own pools for AnyDoc
+//! and custom drivers. LiteParse is different: its one slot, and the line for
+//! it, belong to the whole process. An application's waiting limit then
+//! applies to its own requests, counting everyone in that line: a request is
+//! rejected if as many requests as its application allows already wait,
+//! whichever application they came from.
 //!
 //! A request that finds every slot busy waits for one, behind requests that
 //! arrived earlier. Up to 16 requests wait per driver (`PAPERMUX_MAX_WAITING`,

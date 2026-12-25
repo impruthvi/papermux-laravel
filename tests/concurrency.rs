@@ -744,6 +744,26 @@ async fn a_full_pool_does_not_hold_up_another_driver(app: Application) {
 }
 
 #[laravel::test(app = no_waiting)]
+async fn separate_applications_have_separate_pools(app: Application) {
+    let (papermux, control) = service(&app).await;
+    let other_app = no_waiting();
+    let (other, _) = service(&other_app).await;
+    let held = enqueue(csv(&papermux, "hold-1")).await;
+    control.started("hold-1").await;
+    let rejected = immediate(csv(&papermux, "rejected")).await;
+    assert!(is_overloaded(&rejected), "{rejected:?}");
+
+    let elsewhere = watchdog(csv(&other, "elsewhere")).await;
+
+    assert_eq!(elsewhere.expect("extracts"), "done:elsewhere");
+    control.release("hold-1");
+    watchdog(held)
+        .await
+        .expect("not cancelled")
+        .expect("extracts");
+}
+
+#[laravel::test(app = no_waiting)]
 async fn the_application_stays_responsive_while_a_parser_runs(app: Application) {
     let (papermux, control) = service(&app).await;
     let held = enqueue(csv(&papermux, "hold-1")).await;
@@ -831,6 +851,29 @@ fn the_default_limits_are_two_anydoc_slots_one_per_custom_driver_and_sixteen_wai
     assert!(config.driver_slots.is_empty());
     assert_eq!(PaperMux::DEFAULT_DRIVER_SLOTS, 1);
     assert_eq!(config.max_waiting, 16);
+}
+
+#[cfg(feature = "anydoc")]
+#[laravel::test]
+async fn separate_applications_have_separate_anydoc_pools() {
+    let applications = [no_waiting(), no_waiting()];
+    let mut admitted = Vec::new();
+    for app in &applications {
+        let (papermux, _control) = service(app).await;
+        let anydoc = || {
+            papermux
+                .bytes(b"tide\n1.4\n".as_slice(), InputFormat::Csv)
+                .driver("anydoc")
+                .markdown()
+        };
+        // Both of this application's slots are free, whatever the other holds.
+        admitted.push(pending(anydoc()).await);
+        admitted.push(pending(anydoc()).await);
+        assert!(is_overloaded(&immediate(anydoc()).await));
+    }
+    for extraction in admitted {
+        watchdog(extraction).await.expect("extracts");
+    }
 }
 
 /// AnyDoc cannot be held mid-parse, so its two slots are observed through

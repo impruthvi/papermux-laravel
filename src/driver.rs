@@ -7,12 +7,13 @@
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 
 use laravel::container::Registrar;
 
 use crate::options::ExtractionOptions;
+use crate::pool::Pool;
 use crate::{
     Capability, ConfigurationProblem, Document, InputFormat, OptionsProblem, PaperMuxConfig,
     PaperMuxError,
@@ -24,6 +25,16 @@ pub(crate) struct BuiltIn {
     pub readiness: Option<fn() -> Result<(), PaperMuxError>>,
     pub slots: fn(&PaperMuxConfig) -> u32,
     pub slots_setting: Option<(&'static str, &'static str)>,
+    /// The process's one pool, for a driver whose slots are not each
+    /// application's own.
+    pub shared_pool: Option<fn() -> Pool>,
+}
+
+const LITEPARSE_SLOTS: u32 = 1;
+
+fn liteparse_pool() -> Pool {
+    static POOL: LazyLock<Pool> = LazyLock::new(|| Pool::new(LITEPARSE_SLOTS));
+    POOL.clone()
 }
 
 pub(crate) const DEFAULT_DRIVER: BuiltIn = BuiltIn {
@@ -35,6 +46,7 @@ pub(crate) const DEFAULT_DRIVER: BuiltIn = BuiltIn {
     factory: None,
     slots: |config| config.anydoc_slots,
     slots_setting: Some(("PAPERMUX_ANYDOC_SLOTS", "anydoc_slots")),
+    shared_pool: None,
 };
 
 pub(crate) const BUILT_INS: &[BuiltIn] = &[
@@ -49,8 +61,9 @@ pub(crate) const BUILT_INS: &[BuiltIn] = &[
         factory: Some(|name| Registered::with_documents(name, crate::liteparse::LiteParse)),
         #[cfg(not(feature = "liteparse"))]
         factory: None,
-        slots: |_| 1,
+        slots: |_| LITEPARSE_SLOTS,
         slots_setting: None,
+        shared_pool: Some(liteparse_pool),
     },
 ];
 
