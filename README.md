@@ -12,7 +12,7 @@ Extract Markdown or structured documents from a file, bytes, an upload or a Lara
 
 PaperMux runs [AnyDoc](https://github.com/firecrawl/anydoc) locally by default, without native libraries. [LiteParse](https://github.com/run-llama/liteparse) is an optional second engine for PDFs that need pages and positions. PaperMux adds consistent input limits, bounded concurrency, deadlines and typed errors. It does **not** send documents to a hosted extraction service or perform OCR. Use it for [trusted or controlled workloads](#security-and-operational-limits).
 
-> **Unreleased:** this page describes v0.2, which is not on crates.io yet. The released [0.1.0](https://crates.io/crates/papermux-laravel/0.1.0) extracts Markdown only, with AnyDoc or your own drivers. The quick start works with both. Coming from 0.1.0? Read the [upgrade guide](UPGRADE.md).
+> **Unreleased:** this page describes v0.2, which is not on crates.io yet. It needs **Laravel Rust 0.7**. The released [0.1.0](https://crates.io/crates/papermux-laravel/0.1.0) needs Laravel Rust 0.4 and extracts Markdown only, with AnyDoc or your own drivers. If your application is on 0.4, stay on 0.1.0 and follow [its own README](https://github.com/impruthvi/papermux-laravel/blob/v0.1.0/README.md) until you upgrade the framework. Then read the [upgrade guide](UPGRADE.md).
 
 ## Why not call a parser crate directly?
 
@@ -30,18 +30,18 @@ If one parser in one place is all you need, depending on it directly is simpler.
 
 ### Requirements and installation
 
-Use Rust 1.99 or newer and Laravel Rust 0.4. Create an application:
+Use Rust 1.99 or newer and Laravel Rust 0.7. Create an application:
 
 ```sh
 cargo new --bin --vcs none paper-demo
 cd paper-demo
 ```
 
-Add these entries under the existing `[dependencies]` in the application's `Cargo.toml`:
+Add these entries under the existing `[dependencies]` in the application's `Cargo.toml`. Until v0.2 is released, PaperMux needs a Git dependency; version `0.1` does not work with Laravel Rust 0.7.
 
 ```toml
-laravel-rust = { version = "0.4.0", default-features = false }
-papermux-laravel = "0.1"
+laravel-rust = { version = "0.7.0", default-features = false }
+papermux-laravel = { git = "https://github.com/impruthvi/papermux-laravel" }
 ```
 
 ### Register the provider and inject the service
@@ -100,7 +100,7 @@ Stay with the default unless you need one of these:
 - **PDFs with some empty pages.** AnyDoc rejects a PDF when it finds pages that need OCR. LiteParse returns the text that is there.
 - **A PDF whose lists or tables AnyDoc reads badly.** Compare both on your own documents.
 
-Until v0.2 is released, the `liteparse` feature needs a Git dependency:
+For example, to add LiteParse to the quick start's dependency:
 
 ```toml
 papermux-laravel = { git = "https://github.com/impruthvi/papermux-laravel", features = ["liteparse"] }
@@ -237,7 +237,7 @@ Move expensive parsing to `laravel::task::spawn_blocking`, check `input.check_de
 **Custom only:** replace the PaperMux dependency with the following and set `PAPERMUX_DRIVER=lines` after registering `Lines`.
 
 ```toml
-papermux-laravel = { version = "0.1", default-features = false }
+papermux-laravel = { git = "https://github.com/impruthvi/papermux-laravel", default-features = false }
 ```
 
 ## Testing with `PaperMux::fake()`
@@ -329,15 +329,26 @@ Check for the same heading and bold text as the quick start. This tests Laravel 
 
 ## Compatibility
 
-PaperMux targets one Laravel Rust minor during beta, currently **0.4** with framework defaults disabled. An incompatible framework minor requiring integration changes calls for a new PaperMux minor.
+PaperMux supports one Laravel Rust minor at a time during beta, with framework defaults disabled:
+
+| PaperMux | Laravel Rust | Rust |
+| --- | --- | --- |
+| 0.2 (unreleased) | 0.7 | 1.99 or newer |
+| 0.1.0 | 0.4 | 1.99 or newer |
+
+Cargo treats each 0.x minor of the framework as incompatible, so other combinations put two copies of it in your application, and it does not compile.
+
+<!-- When hosted CI has run with Laravel Rust 0.7, replace the "Hosted CI: pending" row and the sentence about it below, and update the platform table in LITEPARSE.md. -->
 
 | Evidence | Platform | Rust | Laravel Rust | Coverage |
 | --- | --- | --- | --- | --- |
+| **Hosted CI: pending** | Linux x86_64, Linux ARM64, macOS ARM64 | 1.99.0 and stable | 0.7.0 | No results yet |
+| Local run, before hosted CI | macOS ARM64 | 1.99.0 and stable (1.101.0) | 0.7.0 | All four driver selections, with and without PDFium |
 | [Hosted CI, `c7d44d8`](https://github.com/impruthvi/papermux-laravel/actions/runs/52273028873) | Linux x86_64, Linux ARM64, macOS ARM64 | 1.99.0 and stable (1.101.0) | 0.4.0 | All four driver selections, with and without PDFium |
 | Same run | Linux x86_64 | Stable | 0.4.0 | Formatting, Clippy, rustdoc, package contents; separate compatible-patch job |
 | Local Docker, v0.1.0 | Debian 12 ARM64 | 1.100.1 | 0.4.0 | Default release command, AnyDoc 0.2.5 |
 
-The patch job resolves the latest compatible 0.4.x; it resolved 0.4.0 in this run. Later patches are unverified. Windows and Laravel Cloud are provisional: neither has been tested. Hosted results apply only to the linked revision.
+Hosted results for Laravel Rust 0.7 are pending. The linked run tested an earlier revision with 0.4.0 and says nothing about 0.7. The patch job resolves the latest compatible 0.7.x; patches after 0.7.0 are unverified. Windows and Laravel Cloud are provisional: neither has been tested. Hosted results apply only to the linked revision.
 
 ## Development and testing
 
@@ -365,7 +376,7 @@ bash .github/check-features.sh aarch64-apple-darwin both
 
 The scripts, `.github/` and the workflow are in the [repository](https://github.com/impruthvi/papermux-laravel), not in the published crate. To change the pinned LiteParse, follow [these checks](LITEPARSE.md#upgrade-liteparse).
 
-Repeat on Rust 1.99.0 and stable. To reproduce the patch job in a disposable checkout, run `cargo update -p laravel-rust` **before** fetching and enabling offline mode, then use `latest-0.4` instead of `baseline`. See `.github/workflows/ci.yml` in the repository for the full build and lint matrix. Offline mode prevents Cargo downloads; it is not a network sandbox.
+Repeat on Rust 1.99.0 and stable. To reproduce the patch job in a disposable checkout, run `cargo update -p laravel-rust` **before** fetching and enabling offline mode, then use `latest-0.7` instead of `baseline`. See `.github/workflows/ci.yml` in the repository for the full build and lint matrix. Offline mode prevents Cargo downloads; it is not a network sandbox.
 
 ## Credits and license
 

@@ -5,11 +5,39 @@
 v0.2 is not on crates.io yet. This guide compares the main branch with the
 `v0.1.0` tag.
 
-Most applications need no changes. Markdown calls, sources, configuration names
-and default values are the same, AnyDoc is still the default driver, and the
-default installation still needs no native library.
+> **v0.2 needs Laravel Rust 0.7.** PaperMux 0.1.0 needs Laravel Rust 0.4. If your
+> application is on Laravel Rust 0.4, stay on PaperMux 0.1.0 until you upgrade the
+> framework.
 
-### Check these first
+### Upgrade Laravel Rust first
+
+PaperMux supports one minor version of Laravel Rust at a time, and no PaperMux
+version works with 0.5 or 0.6. Move both dependencies together:
+
+1. Read [Laravel Rust's upgrade
+   guide](https://github.com/laravel/rust-framework/blob/v0.7.0/docs/upgrade.md).
+   From 0.4, apply its sections for v0.5.0, v0.6.0 and v0.7.0 in that order. It
+   covers your own code: models, migrations, queues, authentication and more.
+2. Change both entries in `Cargo.toml`. Until v0.2 is on crates.io, PaperMux is a
+   Git dependency. Keep the features you already use on either entry.
+
+   ```toml
+   laravel-rust = { version = "0.7.0", default-features = false }
+   papermux-laravel = { git = "https://github.com/impruthvi/papermux-laravel" }
+   ```
+
+3. Run `cargo tree -i laravel-rust`. It must find one version. If it reports that
+   the specification is ambiguous, another dependency still needs an older
+   framework, and types such as `PaperMuxServiceProvider` do not fit your
+   application.
+
+The minimum Rust version is still 1.99.
+
+After that, PaperMux itself asks little of most applications. Markdown calls,
+sources, configuration names and default values are the same, AnyDoc is still
+the default driver, and the default installation still needs no native library.
+
+### Then check these
 
 **`liteparse` is now a reserved driver name.** It is reserved in every build,
 with or without the `liteparse` feature. If you registered your own driver under

@@ -5,8 +5,9 @@ Markdown, and structured documents with pages and positions. It reads no other
 format and never converts one. Its engine needs PDFium, a native library that
 you deploy with your application. The default installation needs none of this.
 
-`liteparse` is a feature of PaperMux v0.2, which is not on crates.io yet. Until
-it is, depend on the repository, as the examples here do.
+`liteparse` is a feature of PaperMux v0.2, which needs Laravel Rust 0.7 and is
+not on crates.io yet. Until it is, depend on the repository, as the examples here
+do.
 
 ## Install LiteParse
 
@@ -14,7 +15,7 @@ Beside AnyDoc, which stays the default driver:
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.4.0", default-features = false }
+laravel-rust = { version = "0.7.0", default-features = false }
 papermux-laravel = { git = "https://github.com/impruthvi/papermux-laravel", features = ["liteparse"] }
 ```
 
@@ -35,7 +36,7 @@ Or without AnyDoc:
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.4.0", default-features = false }
+laravel-rust = { version = "0.7.0", default-features = false }
 papermux-laravel = { git = "https://github.com/impruthvi/papermux-laravel", default-features = false, features = ["liteparse"] }
 ```
 
@@ -122,9 +123,17 @@ with no setup, and can then fail on the server. It also means that a wrong
 on another machine or in a container.
 
 `PDFIUM_LIB_PATH` therefore has two jobs. While building it is used with
-`PDFIUM_INCLUDE_PATH`; at run time it is used alone. A value in the
-application's `.env` file works at run time if `main` starts the application
-with `Application::run`, but never reaches Cargo.
+`PDFIUM_INCLUDE_PATH`; at run time it is used alone.
+
+A value in the application's `.env` file never reaches Cargo, but works at run
+time if `main` ends in `.run()`, as in the README's quick start. Laravel then loads
+it into the process, both for a LiteParse default and for `.driver("liteparse")`:
+
+- Laravel reads `.env` from the directory the application starts in.
+- A `PDFIUM_LIB_PATH` that the process already has wins, even if it is empty.
+- Only `run` does this. If you create the application inside your own async
+  runtime and call `serve`, or build it in a test, set the variable in the real
+  environment instead.
 
 ### When PDFium is checked
 
@@ -167,12 +176,17 @@ or `DYLD_PRINT_LIBRARIES=1` on macOS.
 
 | Platform | Status |
 | --- | --- |
-| Linux x86_64 and ARM64 (glibc), macOS ARM64 | Tested in [hosted CI](https://github.com/impruthvi/papermux-laravel/actions/runs/52273028873) on native machines, with Rust 1.99.0 and stable (1.101.0) and Laravel Rust 0.4.0 |
+| macOS ARM64 | Tested locally with Laravel Rust 0.7.0, on Rust 1.99.0 and stable (1.101.0). **Hosted CI: pending** |
+| Linux x86_64 and ARM64 (glibc) | **Hosted CI: pending** with Laravel Rust 0.7.0 |
 | Windows, Laravel Cloud | Provisional: not tested |
 | Anything else, including musl and Intel Macs | Not tested |
 
-Each CI job ran all four driver selections: neither, each alone, and both. It
-extracted real PDFs with PDFium in place, and checked in separate processes
+An earlier revision passed [hosted
+CI](https://github.com/impruthvi/papermux-laravel/actions/runs/52273028873) on
+all three with Laravel Rust 0.4.0. That run says nothing about 0.7.
+
+Each CI job runs all four driver selections: neither, each alone, and both. It
+extracts real PDFs with PDFium in place, and checks in separate processes
 what happens without it. The upstream project also publishes PDFium for other
 targets, which says nothing about whether PaperMux works there.
 
