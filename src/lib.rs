@@ -1,5 +1,5 @@
-//! PaperMux for Laravel Rust: one API for extracting Markdown from documents
-//! across engines.
+//! PaperMux for Laravel Rust: one API for extracting Markdown and structured
+//! documents across engines.
 //!
 //! Register [`PaperMuxServiceProvider`] in the application:
 //!
@@ -122,12 +122,15 @@
 //! unregistered name, or the default driver is unknown or not compiled in.
 //! The boot error is a [`PaperMuxError::InvalidConfiguration`] naming the
 //! [`ConfigurationProblem`] and how to fix it. PaperMux never substitutes
-//! another driver for the configured one.
+//! another driver for the configured one. A LiteParse default must also be able
+//! to load PDFium; see [when PDFium is checked](#when-pdfium-is-checked).
 //!
 //! # Drivers
 //!
 //! A driver adapts an engine to PaperMux. The `anydoc` feature, enabled by
-//! default, registers the built-in `anydoc` driver. Applications and packages
+//! default, registers the built-in `anydoc` driver, and the optional
+//! `liteparse` feature the built-in [`liteparse` driver](#liteparse-and-pdfium).
+//! Both names are reserved, even in builds without the feature. Applications and packages
 //! register their own [`Driver`]s by name through
 //! [`RegistersDrivers::papermux_drivers`], in a service provider's `register`
 //! method or the application's `with_services` callback:
@@ -196,32 +199,63 @@
 //! ## Capabilities
 //!
 //! Every driver extracts Markdown, but not necessarily from every format.
+//! [Structured documents](#structured-documents) are optional. The built-in
+//! drivers offer:
+//!
+//! | Driver | Format | [`Capability::Markdown`] | [`Capability::Document`] |
+//! |---|---|---|---|
+//! | `anydoc` | Every [`InputFormat`] except PDF | Yes | Yes, continuous |
+//! | `anydoc` | PDF | Yes | No: [`PaperMuxError::UnsupportedCapability`] |
+//! | `liteparse` | PDF | Yes | Yes, paginated |
+//! | `liteparse` | Every other format | No: [`PaperMuxError::UnsupportedFormat`] | No: [`PaperMuxError::UnsupportedFormat`] |
+//!
 //! Ask before offering a choice to a user or accepting a document:
 //!
-//! ```no_run
-//! # use papermux_laravel::{Capability, InputFormat, PaperMux, PaperMuxError};
-//! # fn example(papermux: &PaperMux) -> Result<(), PaperMuxError> {
-//! // The default driver.
-//! let pdf = papermux.supports(InputFormat::Pdf, Capability::Markdown);
+//! ```
+//! # #[cfg(not(feature = "anydoc"))]
+//! # fn main() {}
+//! # #[cfg(feature = "anydoc")]
+//! # #[tokio::main]
+//! # async fn main() -> laravel::Result<()> {
+//! # let app = laravel::Application::configure()
+//! #     .with_env("PAPERMUX_DRIVER", "anydoc")
+//! #     .with_providers(|providers| { providers.add(papermux_laravel::PaperMuxServiceProvider); })
+//! #     .create();
+//! # app.boot().await?;
+//! # app.scope(async || {
+//! # let papermux = laravel::resolve::<papermux_laravel::PaperMux>().await?;
+//! use papermux_laravel::{Capability, InputFormat};
+//!
+//! // The default driver, here `anydoc`.
+//! assert!(papermux.supports(InputFormat::Pdf, Capability::Markdown));
+//! assert!(!papermux.supports(InputFormat::Pdf, Capability::Document));
+//!
 //! // A driver an extraction would select by name.
-//! let csv = papermux.driver_supports("csv-lines", InputFormat::Csv, Capability::Markdown)?;
-//! // Every format the default driver extracts.
+//! # #[cfg(feature = "liteparse")]
+//! assert!(papermux.driver_supports("liteparse", InputFormat::Pdf, Capability::Document)?);
+//! assert!(papermux.driver_supports("typo", InputFormat::Pdf, Capability::Document).is_err());
+//!
+//! // Every format the default driver returns as a structured document.
 //! let formats: Vec<InputFormat> = InputFormat::ALL
 //!     .iter()
 //!     .copied()
-//!     .filter(|&format| papermux.supports(format, Capability::Markdown))
+//!     .filter(|&format| papermux.supports(format, Capability::Document))
 //!     .collect();
-//! # let _ = (pdf, csv, formats);
-//! # Ok(())
+//! assert_eq!(formats.len(), InputFormat::ALL.len() - 1);
+//! # laravel::Result::Ok(())
+//! # }).await
 //! # }
 //! ```
 //!
-//! Discovery reads no document and runs no parser. It asks each driver's own
-//! [`Driver::supports`] declaration, the same one every extraction is checked
-//! against, so an extraction PaperMux reports unsupported fails with
-//! [`PaperMuxError::UnsupportedFormat`] before its source is read, and one
-//! it reports supported reaches the selected driver. Support is about the
-//! format, not a particular document, which can still be damaged.
+//! Discovery reads no document, runs no parser and does not load PDFium. It
+//! asks each driver's own declarations, [`Driver::supports`] and
+//! [`DocumentDriver::supports_document`], the same ones every extraction is
+//! checked against. An extraction PaperMux reports unsupported therefore fails
+//! before its source is read: with [`PaperMuxError::UnsupportedFormat`] if the
+//! driver does not read the format at all, or
+//! [`PaperMuxError::UnsupportedCapability`] if it reads the format but does not
+//! offer the operation. Support is about the format, not a particular document,
+//! which can still be damaged.
 //!
 //! ## Driver options
 //!
@@ -251,7 +285,7 @@
 //! [`OptionsProblem::Mismatched`]; a value the driver rejects, with
 //! [`OptionsProblem::InvalidValue`] naming the option but never its value.
 //! Options are never ignored, and belong to their extraction alone. The
-//! built-in `anydoc` driver takes none, since its engine has no settings.
+//! built-in drivers take none.
 //!
 //! Handle rejections like any other failure:
 //!
@@ -288,6 +322,79 @@
 //! ```shell
 //! cargo run --example custom_driver --no-default-features
 //! ```
+//!
+//! ## Structured documents from custom drivers
+//!
+//! [`Drivers::add`] registers a driver for Markdown only. To offer structured
+//! documents too, implement [`DocumentDriver`] and register the driver with
+//! [`Drivers::add_document_driver`]:
+//!
+//! ```
+//! use papermux_laravel::{
+//!     Block, BlockKind, Content, Document, DocumentDriver, Driver, Input, InputFormat,
+//!     PaperMuxError, PaperMuxServiceProvider, RegistersDrivers,
+//! };
+//!
+//! struct CsvLines;
+//!
+//! impl CsvLines {
+//!     fn lines(input: &Input) -> Result<Vec<String>, PaperMuxError> {
+//!         let text = std::str::from_utf8(input.bytes())
+//!             .map_err(|_| PaperMuxError::InvalidDocument)?;
+//!         Ok(text.lines().map(str::to_owned).collect())
+//!     }
+//! }
+//!
+//! impl Driver for CsvLines {
+//!     type Options = ();
+//!
+//!     fn supports(&self, format: InputFormat) -> bool {
+//!         format == InputFormat::Csv
+//!     }
+//!
+//!     async fn markdown(&self, input: Input, (): &()) -> Result<String, PaperMuxError> {
+//!         Ok(Self::lines(&input)?.iter().map(|line| format!("- {line}\n")).collect())
+//!     }
+//! }
+//!
+//! impl DocumentDriver for CsvLines {
+//!     fn supports_document(&self, format: InputFormat) -> bool {
+//!         format == InputFormat::Csv
+//!     }
+//!
+//!     async fn document(&self, input: Input, (): &()) -> Result<Document, PaperMuxError> {
+//!         let list = BlockKind::List { ordered: false, items: Self::lines(&input)? };
+//!         Ok(Document::new(input.format(), Content::Continuous(vec![Block::new(list)])))
+//!     }
+//! }
+//!
+//! # #[tokio::main]
+//! # async fn main() -> laravel::Result<()> {
+//! let app = laravel::Application::configure()
+//!     .with_env("PAPERMUX_DRIVER", "csv-lines")
+//!     .with_providers(|providers| {
+//!         providers.add(PaperMuxServiceProvider);
+//!     })
+//!     .with_services(|app| {
+//!         app.papermux_drivers().add_document_driver("csv-lines", CsvLines);
+//!     })
+//!     .create();
+//! # app.boot().await?;
+//! # app.scope(async || {
+//! # let papermux = laravel::resolve::<papermux_laravel::PaperMux>().await?;
+//! # let document = papermux.bytes(b"a\nb".to_vec(), InputFormat::Csv).document().await?;
+//! # assert_eq!(document.page_count(), None);
+//! # laravel::Result::Ok(())
+//! # }).await
+//! # }
+//! ```
+//!
+//! Both operations take the same options and share the driver's slots.
+//! [`DocumentDriver::supports_document`] is asked only about formats that
+//! [`Driver::supports`] accepts. PaperMux sets [`Document::format`] to the
+//! resolved format. If the driver returns pages, they must be numbered from 1
+//! without gaps, or the extraction fails with
+//! [`PaperMuxError::ExtractionFailed`].
 //!
 //! # Uploads
 //!
@@ -403,8 +510,142 @@
 //!
 //! Formatting and fidelity follow the engine, so output is not identical
 //! across formats. AnyDoc does not detect damage to RTF or CSV text: a
-//! damaged file in those formats can yield partial Markdown rather than
+//! damaged file in those formats can yield partial output rather than
 //! [`PaperMuxError::InvalidDocument`].
+//!
+//! # Structured documents
+//!
+//! [`Extraction::document`] returns a [`Document`]: typed headings, paragraphs,
+//! lists and tables in reading order, instead of Markdown to parse again.
+//!
+//! ```
+//! # #[cfg(not(feature = "anydoc"))]
+//! # fn main() {}
+//! # #[cfg(feature = "anydoc")]
+//! # #[tokio::main]
+//! # async fn main() -> laravel::Result<()> {
+//! # let app = laravel::Application::configure()
+//! #     .with_env("PAPERMUX_DRIVER", "anydoc")
+//! #     .with_providers(|providers| { providers.add(papermux_laravel::PaperMuxServiceProvider); })
+//! #     .create();
+//! # app.boot().await?;
+//! # app.scope(async || {
+//! # let papermux = laravel::resolve::<papermux_laravel::PaperMux>().await?;
+//! use papermux_laravel::{BlockKind, Content, InputFormat};
+//!
+//! let request = papermux.bytes(b"Port,Count\nBay,3\n".to_vec(), InputFormat::Csv);
+//! let markdown = request.clone().markdown().await?;
+//! assert!(markdown.contains("Bay"));
+//!
+//! let document = request.document().await?;
+//! let blocks = match &document.content {
+//!     Content::Continuous(blocks) => blocks.iter().collect::<Vec<_>>(),
+//!     Content::Paginated(pages) => pages.iter().flat_map(|page| &page.blocks).collect(),
+//! };
+//! for block in blocks {
+//!     match &block.kind {
+//!         BlockKind::Heading { text, level } => println!("{level:?} {text}"),
+//!         BlockKind::Paragraph(text) | BlockKind::Text(text) => println!("{text}"),
+//!         BlockKind::List { items, .. } => println!("{} items", items.len()),
+//!         BlockKind::Table(table) => assert_eq!(table.rows[1].cells[0].text, "Bay"),
+//!         _ => {} // Later versions can add kinds.
+//!     }
+//! }
+//! # laravel::Result::Ok(())
+//! # }).await
+//! # }
+//! ```
+//!
+//! The two operations are independent. PaperMux keeps no result, so asking for
+//! both, as here, reads the source and parses the document twice, and each
+//! takes its own turn for a slot with its own deadline.
+//!
+//! ## Pages or continuous content
+//!
+//! [`Content::Paginated`] has one [`Page`] for every page of the document,
+//! numbered from 1 and including pages without text, so a page number always
+//! refers to the original document. LiteParse returns PDFs this way.
+//!
+//! [`Content::Continuous`] is one sequence of blocks without pages, and
+//! [`Document::page_count`] is then `None`. AnyDoc returns every format this
+//! way, including slides and sheets, which PaperMux does not present as pages.
+//!
+//! ## Positions
+//!
+//! A [`BoundingBox`] gives a block's place on its page as fractions of the
+//! page's width and height, from 0 to 1, measured from the top left corner of
+//! the page as displayed. Multiply by the size at which you show the page.
+//!
+//! Positions are optional. AnyDoc has none. LiteParse has them for most blocks,
+//! but not where the position is unreliable, such as for paragraphs in a
+//! monospaced font or text that lies mostly outside the page.
+//!
+//! ## Tables
+//!
+//! A merged [`Cell`] appears once, where it starts, with its
+//! [`row_span`](Cell::row_span) and [`column_span`](Cell::column_span). Rows can
+//! therefore hold fewer cells than the table has columns.
+//! [`is_header`](Cell::is_header) is `None` if the engine did not find any
+//! header row, which is not the same as `Some(false)`. Both engines can guess
+//! which rows are headers.
+//!
+//! AnyDoc takes both spans from the file. LiteParse infers tables from the
+//! page. It recognizes cells that span columns only where the table's rules
+//! show them, and never cells that span rows: those appear as one cell with
+//! empty cells below it.
+//!
+//! ## What is lost
+//!
+//! All text is plain. Neither driver keeps emphasis, colours, link targets,
+//! images or formulas as such.
+//!
+//! - **AnyDoc** keeps the text of links and the alternative text of images. It
+//!   flattens nested lists and the contents of cells into text, and puts
+//!   footnotes after the body without marking where they were referenced. It
+//!   returns no title, author or subject.
+//! - **LiteParse** infers headings, their levels, lists, header rows and reading
+//!   order from the layout, so check them on your own documents. It drops list
+//!   nesting and original item numbers, and joins adjacent lists of the same
+//!   kind. A word hyphenated across lines in a monospaced font stays split.
+//!   Text beside the layout, such as a sideways note, becomes
+//!   [`BlockKind::Text`]; LiteParse's Markdown leaves it out. The title, author
+//!   and subject come from the PDF's Info dictionary, not from its XMP metadata.
+//!
+//! ## Serialization
+//!
+//! A [`Document`] implements `serde::Serialize`, with snake_case names and
+//! enums as `type` and `value` or `items`. Values that are not known are left
+//! out:
+//!
+//! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use papermux_laravel::{Block, BlockKind, BoundingBox, Content, Document, InputFormat, Page};
+//!
+//! let mut block = Block::new(BlockKind::Paragraph("Low water at noon.".into()));
+//! block.bounding_box = BoundingBox::new(0.125, 0.25, 0.5, 0.0625);
+//! let page = Page { number: 1, blocks: vec![block] };
+//! let document = Document::new(InputFormat::Pdf, Content::Paginated(vec![page]));
+//!
+//! assert_eq!(
+//!     serde_json::to_value(&document)?,
+//!     serde_json::json!({
+//!         "format": "pdf",
+//!         "content": {"type": "paginated", "items": [{
+//!             "number": 1,
+//!             "blocks": [{
+//!                 "kind": {"type": "paragraph", "value": "Low water at noon."},
+//!                 "bounding_box": {"x": 0.125, "y": 0.25, "width": 0.5, "height": 0.0625},
+//!             }],
+//!         }]},
+//!     })
+//! );
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Use it for responses, not as a storage format. There is no `Deserialize`,
+//! and the shape can change with PaperMux's version. To keep extracted content,
+//! map it to a type of your own. `Debug` output omits the text and metadata.
 //!
 //! # Failures
 //!
@@ -414,11 +655,27 @@
 //! incomplete or encrypted document in a supported format fails with
 //! [`PaperMuxError::InvalidDocument`].
 //!
-//! Only a PDF's text layer is extracted. When AnyDoc reports that pages are
-//! scanned or image-only, extraction fails with [`PaperMuxError::NeedsOcr`]
-//! naming them, rather than returning Markdown that silently omits them.
+//! ## PDFs without text
+//!
+//! Both drivers read only a PDF's text layer, and neither runs OCR. They
+//! report missing text differently, because the engines know different things:
+//!
+//! | PDF | `anydoc` | `liteparse` |
+//! |---|---|---|
+//! | No page has text | [`NeedsOcr`](PaperMuxError::NeedsOcr) | [`NoExtractableText`](PaperMuxError::NoExtractableText) |
+//! | Mixed: some pages have text | [`NeedsOcr`](PaperMuxError::NeedsOcr) for the pages AnyDoc flags | The text; a document keeps the empty pages |
+//!
+//! [`PaperMuxError::NeedsOcr`] names the pages that AnyDoc reports as scanned
+//! or image-only, instead of returning Markdown that silently omits them.
 //! AnyDoc can report other pages without text, such as blank pages, the same
-//! way. PaperMux does not retry, switch drivers or run OCR in response:
+//! way. For a PDF without text in which it flags no page, it fails with
+//! [`PaperMuxError::ExtractionFailed`].
+//!
+//! [`PaperMuxError::NoExtractableText`] means that LiteParse processed every
+//! page and found no text. It cannot tell a scan from a blank document, so this
+//! does not mean that OCR would help. LiteParse also does not report which
+//! pages of a mixed PDF are scans: in a document they are pages without
+//! blocks, and Markdown does not show them at all.
 //!
 //! ```no_run
 //! # use papermux_laravel::{PaperMux, PaperMuxError};
@@ -426,31 +683,34 @@
 //! match papermux.file("storage/app/permit.pdf").markdown().await {
 //!     Ok(markdown) => println!("{markdown}"),
 //!     Err(PaperMuxError::NeedsOcr { pages, page_count }) => {
-//!         println!("{} of {page_count} pages are scanned", pages.len());
+//!         println!("{} of {page_count} pages need OCR", pages.len());
 //!     }
+//!     Err(PaperMuxError::NoExtractableText) => println!("Blank or scanned."),
 //!     Err(error) => return Err(error),
 //! }
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! LiteParse cannot tell a scanned PDF from a blank one. When it processes
-//! every page and finds no text, extraction fails with
-//! [`PaperMuxError::NoExtractableText`], which does not mean that OCR is
-//! required. If any page has text, the Markdown contains that text and the
-//! empty pages add nothing. A page that cannot be processed, or a PDF beyond
-//! the engine's limit of 1,000 pages, fails with
-//! [`PaperMuxError::ExtractionFailed`] instead of returning partial Markdown.
+//! PaperMux does not retry, switch drivers or run OCR in response to these or
+//! any other failure. To try another driver, name it in a second extraction.
 //!
-//! [`Extraction::document`] follows the same rules, but keeps the empty pages
-//! of a PDF that has text, so every [`Page`] has its original number. It
-//! returns LiteParse's own layout: headings, table headers and reading order
-//! are inferred from the page, and a cell that spans rows is not recognized.
-//! A block without a reliable position has no [`BoundingBox`].
+//! ## Incomplete results
+//!
+//! PaperMux does not return part of a document when it knows that something is
+//! missing. With LiteParse, a page that cannot be processed, or a PDF beyond
+//! the engine's limit of 1,000 pages, fails the whole extraction with
+//! [`PaperMuxError::ExtractionFailed`], for Markdown and documents alike.
+//!
+//! Some damage is invisible to the engines. PDFium trusts the page count that a
+//! PDF declares, so pages missing from a damaged count are not noticed, and it
+//! reads a page whose content is missing as an empty page. The same is true of
+//! damaged [RTF and CSV](#supported-formats).
 //!
 //! # Deadlines
 //!
-//! The first poll of [`Extraction::markdown`] starts one monotonic deadline.
+//! The first poll of [`Extraction::markdown`] or [`Extraction::document`]
+//! starts one monotonic deadline.
 //! Building a request costs no time against it. Admission, waiting for a
 //! slot, source reads, validation, parsing and result delivery share 60
 //! seconds by default. Set [`PaperMuxConfig::timeout_seconds`] or
@@ -461,7 +721,9 @@
 //! queue returns [`PaperMuxError::Overloaded`] (HTTP 503) immediately.
 //! An expired waiter leaves the queue without reading its source. A read
 //! or parser already running may keep consuming CPU, memory and its slot
-//! until it finishes or unwinds. PaperMux discards late results and never
+//! until it finishes or unwinds: the parser is ordinary code on a thread of the
+//! same process, native code in PDFium's case, and Rust has no safe way to stop
+//! it. PaperMux discards late results and never
 //! retries automatically because a retry could overlap the original work.
 //! An in-process timeout cannot guarantee cancellation. Hard termination
 //! would require process isolation.
@@ -488,7 +750,13 @@
 //! it, belong to the whole process. An application's waiting limit then
 //! applies to its own requests, counting everyone in that line: a request is
 //! rejected if as many requests as its application allows already wait,
-//! whichever application they came from.
+//! whichever application they came from. With limits of 2 and 16, for example,
+//! two waiting requests from either application are enough to reject the next
+//! one from the first, while the second can still add 14.
+//!
+//! One slot means that LiteParse extracts one document at a time in each
+//! process, and that a slow PDF delays the ones behind it. Run more processes to
+//! extract more at once.
 //!
 //! A request that finds every slot busy waits for one, behind requests that
 //! arrived earlier. Up to 16 requests wait per driver (`PAPERMUX_MAX_WAITING`,
@@ -570,11 +838,12 @@
 //! failure, showing "Server Error" outside debug mode.
 //!
 //! The boundary is narrow: it covers each poll of the driver's
-//! [`markdown`](Driver::markdown) future. A panic in the application's own
+//! [`markdown`](Driver::markdown) or [`document`](DocumentDriver::document)
+//! future. A panic in the application's own
 //! code, in the strict fake, in a driver's [`supports`](Driver::supports) or
 //! [`validate`](Driver::validate), or while a driver's state is dropped
 //! unwinds as usual. A panic on a blocking thread reaches the boundary only
-//! if the driver resumes it, as the built-in driver does; see
+//! if the driver resumes it, as the built-in drivers do; see
 //! [`Driver`](Driver#panics).
 //!
 //! What PaperMux guarantees, and what it cannot:
@@ -636,6 +905,37 @@
 //!         .assert_extracted_count(1);
 //! }
 //! # fn main() {}
+//! ```
+//!
+//! Structured documents work the same way. A document is an ordinary value, so
+//! a test can build the one it needs:
+//!
+//! ```
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), papermux_laravel::PaperMuxError> {
+//! use papermux_laravel::{
+//!     Block, BlockKind, Content, Document, ExpectedExtraction, InputFormat, Page, PaperMux,
+//!     PaperMuxError,
+//! };
+//!
+//! let papermux = PaperMux::fake();
+//! papermux.with_document_driver("liteparse", [InputFormat::Pdf], [InputFormat::Pdf]);
+//!
+//! let permit = ExpectedExtraction::file("permit.pdf").driver("liteparse").document();
+//! let blocks = vec![Block::new(BlockKind::Paragraph("Berth 4".into()))];
+//! let pages = vec![Page { number: 1, blocks }];
+//! papermux
+//!     .returns_document(permit.clone(), Document::new(InputFormat::Pdf, Content::Paginated(pages)))
+//!     .fails(permit.clone(), PaperMuxError::NoExtractableText);
+//!
+//! // The application's code would make these calls.
+//! let request = papermux.file("permit.pdf").driver("liteparse");
+//! assert_eq!(request.clone().document().await?.page_count(), Some(1));
+//! assert!(matches!(request.document().await, Err(PaperMuxError::NoExtractableText)));
+//!
+//! papermux.assert_extracted(permit).assert_extracted_count(2).assert_all_extracted();
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! The fake is strict:
@@ -711,7 +1011,9 @@
 //!
 //! An application that is not faked is still checked when it boots. A fake
 //! only shows how the application handles PaperMux's outcomes, never that a
-//! real engine extracts a document correctly.
+//! real engine extracts a document correctly or that PDFium is installed.
+//!
+#![doc = include_str!("../LITEPARSE.md")]
 
 #[cfg(feature = "anydoc")]
 mod anydoc;
