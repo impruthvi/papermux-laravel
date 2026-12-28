@@ -2,8 +2,8 @@
 
 use laravel::testing::prelude::*;
 use papermux_laravel::{
-    Block, BlockKind, Capability, Content, Document, InputFormat, PaperMux, PaperMuxError,
-    PaperMuxServiceProvider,
+    Block, BlockKind, Capability, Content, Document, ExpectedExtraction, InputFormat,
+    Page as DocumentPage, PaperMux, PaperMuxError, PaperMuxServiceProvider,
 };
 use serde_json::json;
 
@@ -948,4 +948,57 @@ async fn missing_pdfium_prevents_a_liteparse_default_from_booting() {
         "{error:#}"
     );
     assert!(format!("{error:#}").contains("PDFIUM_LIB_PATH"));
+}
+
+/// The same process then fails to boot the real driver, so PDFium really was
+/// out of reach while the fake answered.
+#[laravel::test]
+#[ignore = "run in a separate process without PDFium on any loader path"]
+async fn missing_pdfium_leaves_the_strict_fake_working() {
+    let app = application("liteparse");
+    let fake = app.swap(PaperMux::fake());
+    app.boot().await.expect("the fake needs no engine");
+    fake.with_document_driver("liteparse", [InputFormat::Pdf], [InputFormat::Pdf]);
+    let expected = ExpectedExtraction::file("absent/ledger.pdf");
+    let scoped = expected.clone().driver("liteparse");
+    let programmed = Document::new(
+        InputFormat::Pdf,
+        Content::Paginated(vec![DocumentPage {
+            number: 1,
+            blocks: vec![Block::new(BlockKind::Text("Programmed".into()))],
+        }]),
+    );
+    fake.returns(expected.clone(), "# Programmed")
+        .returns_document(scoped.clone(), programmed.clone())
+        .fails(scoped.clone(), PaperMuxError::NoExtractableText);
+
+    let request = || fake.file("absent/ledger.pdf");
+    assert_eq!(request().markdown().await.unwrap(), "# Programmed");
+    // Still strict: the wrong operation fails and uses up no response.
+    let wrong = tokio::spawn(request().document()).await;
+    assert!(wrong.unwrap_err().is_panic());
+    assert_eq!(
+        request().driver("liteparse").document().await.unwrap(),
+        programmed
+    );
+    let failed = request().driver("liteparse").markdown().await;
+    assert!(
+        matches!(failed, Err(PaperMuxError::NoExtractableText)),
+        "{failed:?}"
+    );
+    fake.assert_extracted(expected)
+        .assert_extracted(scoped)
+        .assert_extracted_count(4);
+    // A strict fake reports the unexpected request again when dropped.
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop((fake, app))));
+    assert!(dropped.is_err());
+
+    let error = application("liteparse").boot().await.unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<PaperMuxError>(),
+            Some(PaperMuxError::DriverUnavailable)
+        ),
+        "{error:#}"
+    );
 }

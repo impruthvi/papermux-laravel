@@ -295,6 +295,12 @@ cargo run --no-default-features --example custom_driver --locked
 cargo doc --no-deps --all-features --locked
 ```
 
+LiteParse has its own checks, which provision PDFium for a native Linux x86_64, Linux ARM64 or macOS ARM64 machine and also run with the library missing. Pass the Rust target and `none`, `anydoc`, `liteparse` or `both`:
+
+```sh
+bash .github/check-features.sh aarch64-apple-darwin both
+```
+
 Repeat on Rust 1.99.0 and stable. To reproduce the patch job in a disposable checkout, run `cargo update -p laravel-rust` **before** fetching and enabling offline mode, then use `latest-0.4` instead of `baseline`. See `.github/workflows/ci.yml` in the repository for the full build and lint matrix. Offline mode prevents Cargo downloads; it is not a network sandbox.
 
 ## Credits and license

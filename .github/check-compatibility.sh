@@ -7,7 +7,7 @@ case "$framework" in
   *) echo "Unknown framework selection: $framework" >&2; exit 1 ;;
 esac
 
-# Keep the explicit feature combinations in ci.yml exhaustive.
+# Keep the selections in check-features.sh and ci.yml exhaustive.
 cargo metadata --locked --offline --no-deps --format-version 1 | jq -e '
   .packages[0] |
   if .features != {
