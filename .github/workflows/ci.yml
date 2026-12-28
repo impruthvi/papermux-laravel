@@ -18,24 +18,35 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
+  # Every job tests all four driver selections; see check-features.sh.
   test:
-    name: ${{ matrix.os }} / Rust ${{ matrix.rust }} / Laravel ${{ matrix.framework }}
+    name: ${{ matrix.target }} / Rust ${{ matrix.rust }} / Laravel ${{ matrix.framework }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, aarch64-apple-darwin]
         rust: ["1.99.0", stable]
         framework: [baseline]
         include:
-          - os: ubuntu-latest
+          # Native runners. GitHub offers no `latest` label for Linux ARM64.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-gnu
             rust: stable
             framework: baseline
             quality: true
-          - os: ubuntu-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
             rust: stable
             framework: latest-0.4
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v7
         with:
@@ -51,12 +62,12 @@ jobs:
         if: matrix.framework == 'latest-0.4'
         run: cargo update -p laravel-rust
 
-      # PDFium's build script downloads the library outside `target`, and a
-      # cached build does not run it again, so both must be cached together.
+      # The provisioned PDFium and the LiteParse build that expects it are
+      # cached together, separately for each architecture.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.framework }}-pdfium
-          cache-directories: ~/.cache/pdfium-rs
+          key: ${{ matrix.target }}-${{ matrix.framework }}-provisioned
+          cache-directories: ~/.cache/papermux-pdfium
 
       - name: Prepare dependencies
         run: |
@@ -67,28 +78,25 @@ jobs:
         shell: bash
         run: bash .github/check-compatibility.sh ${{ matrix.framework }} | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Default features
-        run: |
-          cargo build --locked
-          cargo test --locked
+      # From here on, builds find an empty directory instead of PDFium. Only
+      # the tests that need the library are pointed at it.
+      - name: Provision PDFium for ${{ matrix.target }}
+        shell: bash
+        run: bash .github/provision-pdfium.sh ${{ matrix.target }} | tee -a "$GITHUB_ENV"
 
-      - name: Custom drivers and fakes
+      - name: Default installation, without PDFium
+        run: bash .github/check-features.sh ${{ matrix.target }} anydoc
+
+      - name: Custom drivers and fakes only
         run: |
-          cargo check --no-default-features --locked
-          cargo build --no-default-features --locked
-          cargo test --no-default-features --locked
+          bash .github/check-features.sh ${{ matrix.target }} none
           cargo run --no-default-features --example custom_driver --locked
 
-      # Exercise equivalent selections just once, reusing the compiled dependencies.
-      - name: Individual features and all combinations
-        if: matrix.quality
-        run: |
-          cargo build --no-default-features --features anydoc --locked
-          cargo test --no-default-features --features anydoc --locked
-          cargo build --no-default-features --features liteparse --locked
-          cargo test --no-default-features --features liteparse --locked
-          cargo build --all-features --locked
-          cargo test --all-features --locked
+      - name: LiteParse only
+        run: bash .github/check-features.sh ${{ matrix.target }} liteparse
+
+      - name: AnyDoc and LiteParse
+        run: bash .github/check-features.sh ${{ matrix.target }} both
 
       - name: Formatting and Clippy
         if: matrix.quality
