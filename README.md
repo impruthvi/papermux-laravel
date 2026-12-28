@@ -338,17 +338,13 @@ PaperMux supports one Laravel Rust minor at a time during beta, with framework d
 
 Cargo treats each 0.x minor of the framework as incompatible, so other combinations put two copies of it in your application, and it does not compile.
 
-<!-- When hosted CI has run with Laravel Rust 0.7, replace the "Hosted CI: pending" row and the sentence about it below, and update the platform table in LITEPARSE.md. -->
-
 | Evidence | Platform | Rust | Laravel Rust | Coverage |
 | --- | --- | --- | --- | --- |
-| **Hosted CI: pending** | Linux x86_64, Linux ARM64, macOS ARM64 | 1.99.0 and stable | 0.7.0 | No results yet |
-| Local run, before hosted CI | macOS ARM64 | 1.99.0 and stable (1.101.0) | 0.7.0 | All four driver selections, with and without PDFium |
-| [Hosted CI, `c7d44d8`](https://github.com/impruthvi/papermux-laravel/actions/runs/52273028873) | Linux x86_64, Linux ARM64, macOS ARM64 | 1.99.0 and stable (1.101.0) | 0.4.0 | All four driver selections, with and without PDFium |
-| Same run | Linux x86_64 | Stable | 0.4.0 | Formatting, Clippy, rustdoc, package contents; separate compatible-patch job |
+| [Hosted CI, `57fab83`](https://github.com/impruthvi/papermux-laravel/actions/runs/52281755644) | Linux x86_64, Linux ARM64, macOS ARM64 | 1.99.0 and stable (1.101.0) | 0.7.0 | All four driver selections, with and without PDFium |
+| Same run | Linux x86_64 | Stable | 0.7.0 | Formatting, Clippy, rustdoc, package contents; separate compatible-patch job |
 | Local Docker, v0.1.0 | Debian 12 ARM64 | 1.100.1 | 0.4.0 | Default release command, AnyDoc 0.2.5 |
 
-Hosted results for Laravel Rust 0.7 are pending. The linked run tested an earlier revision with 0.4.0 and says nothing about 0.7. The patch job resolves the latest compatible 0.7.x; patches after 0.7.0 are unverified. Windows and Laravel Cloud are provisional: neither has been tested. Hosted results apply only to the linked revision.
+The patch job resolves the latest compatible 0.7.x; it resolved 0.7.0 in this run. Later patches are unverified. Windows and Laravel Cloud are provisional: neither has been tested. Hosted results apply only to the linked revision.
 
 ## Development and testing
 

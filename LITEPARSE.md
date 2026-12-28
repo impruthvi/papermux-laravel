@@ -176,14 +176,9 @@ or `DYLD_PRINT_LIBRARIES=1` on macOS.
 
 | Platform | Status |
 | --- | --- |
-| macOS ARM64 | Tested locally with Laravel Rust 0.7.0, on Rust 1.99.0 and stable (1.101.0). **Hosted CI: pending** |
-| Linux x86_64 and ARM64 (glibc) | **Hosted CI: pending** with Laravel Rust 0.7.0 |
+| Linux x86_64 and ARM64 (glibc), macOS ARM64 | Tested in [hosted CI](https://github.com/impruthvi/papermux-laravel/actions/runs/52281755644) on native machines, with Rust 1.99.0 and stable (1.101.0) and Laravel Rust 0.7.0 |
 | Windows, Laravel Cloud | Provisional: not tested |
 | Anything else, including musl and Intel Macs | Not tested |
-
-An earlier revision passed [hosted
-CI](https://github.com/impruthvi/papermux-laravel/actions/runs/52273028873) on
-all three with Laravel Rust 0.4.0. That run says nothing about 0.7.
 
 Each CI job runs all four driver selections: neither, each alone, and both. It
 extracts real PDFs with PDFium in place, and checks in separate processes
