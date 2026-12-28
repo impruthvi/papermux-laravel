@@ -44,7 +44,7 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             rust: stable
-            framework: latest-0.4
+            framework: latest-0.7
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
@@ -59,7 +59,7 @@ jobs:
 
       # Only this disposable checkout departs from the committed lockfile.
       - name: Resolve the latest compatible Laravel patch
-        if: matrix.framework == 'latest-0.4'
+        if: matrix.framework == 'latest-0.7'
         run: cargo update -p laravel-rust
 
       # The provisioned PDFium and the LiteParse build that expects it are

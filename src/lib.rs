@@ -1,6 +1,10 @@
 //! PaperMux for Laravel Rust: one API for extracting Markdown and structured
 //! documents across engines.
 //!
+//! This version needs Laravel Rust 0.7. Applications on Laravel Rust 0.4 should
+//! stay on PaperMux 0.1.0 until they upgrade the framework; see the
+//! [upgrade guide](https://github.com/impruthvi/papermux-laravel/blob/main/UPGRADE.md).
+//!
 //! Register [`PaperMuxServiceProvider`] in the application:
 //!
 //! ```no_run
@@ -311,7 +315,7 @@
 //! Without default features, PaperMux depends on no engine:
 //!
 //! ```toml
-//! papermux-laravel = { version = "0.1", default-features = false }
+//! papermux-laravel = { git = "https://github.com/impruthvi/papermux-laravel", default-features = false }
 //! ```
 //!
 //! The default driver is still `anydoc`, which is then not compiled in, so

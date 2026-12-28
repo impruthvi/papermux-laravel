@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-framework=${1:?Expected baseline or latest-0.4}
+framework=${1:?Expected baseline or latest-0.7}
 case "$framework" in
-  baseline|latest-0.4) ;;
+  baseline|latest-0.7) ;;
   *) echo "Unknown framework selection: $framework" >&2; exit 1 ;;
 esac
 
@@ -17,8 +17,8 @@ cargo metadata --locked --offline --no-deps --format-version 1 | jq -e '
   } then
     error("Update the CI feature combinations for the changed Cargo features")
   elif [.dependencies[] | select(.name == "laravel-rust") | [.req, .uses_default_features]]
-       != [["^0.4.0", false]] then
-    error("Expected Laravel Rust ^0.4.0 with default features disabled")
+       != [["^0.7.0", false]] then
+    error("Expected Laravel Rust ^0.7.0 with default features disabled")
   else true end
 ' >/dev/null
 
@@ -43,8 +43,8 @@ check_graph() {
         error("Expected exactly one Laravel Rust version")
       else
         $laravel[0] |
-        if (.version | test("^0[.]4[.][0-9]+$") | not) or
-           ($framework == "baseline" and .version != "0.4.0") then
+        if (.version | test("^0[.]7[.][0-9]+$") | not) or
+           ($framework == "baseline" and .version != "0.7.0") then
           error("Unexpected Laravel Rust version \(.version)")
         elif $nodes[.id].features | index("default") then
           error("Laravel Rust defaults enabled")
