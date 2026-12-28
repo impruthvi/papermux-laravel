@@ -1,9 +1,9 @@
 [package]
 name = "papermux-laravel"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
-description = "Extract Markdown in Laravel Rust with local AnyDoc or custom drivers, configurable limits, typed errors and a strict fake."
+description = "Extract Markdown and structured documents in Laravel Rust with local AnyDoc, optional LiteParse or custom drivers, resource limits, typed errors and a strict fake."
 license = "MIT"
 repository = "https://github.com/impruthvi/papermux-laravel"
 readme = "README.md"

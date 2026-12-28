@@ -5,9 +5,8 @@ Markdown, and structured documents with pages and positions. It reads no other
 format and never converts one. Its engine needs PDFium, a native library that
 you deploy with your application. The default installation needs none of this.
 
-`liteparse` is a feature of PaperMux v0.2, which needs Laravel Rust 0.7 and is
-not on crates.io yet. Until it is, depend on the repository, as the examples here
-do.
+`liteparse` is a feature of PaperMux 0.2 and later. PaperMux 0.2 needs Laravel
+Rust 0.7.
 
 ## Install LiteParse
 
@@ -16,7 +15,7 @@ Beside AnyDoc, which stays the default driver:
 ```toml
 [dependencies]
 laravel-rust = { version = "0.7.0", default-features = false }
-papermux-laravel = { git = "https://github.com/impruthvi/papermux-laravel", features = ["liteparse"] }
+papermux-laravel = { version = "0.2", features = ["liteparse"] }
 ```
 
 Name the driver on the extractions that should use it. Every other extraction
@@ -37,7 +36,7 @@ Or without AnyDoc:
 ```toml
 [dependencies]
 laravel-rust = { version = "0.7.0", default-features = false }
-papermux-laravel = { git = "https://github.com/impruthvi/papermux-laravel", default-features = false, features = ["liteparse"] }
+papermux-laravel = { version = "0.2", default-features = false, features = ["liteparse"] }
 ```
 
 The default driver is still `anydoc`, which this build leaves out, so select
