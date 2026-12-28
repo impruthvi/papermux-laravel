@@ -8,9 +8,11 @@
 [![MSRV](https://img.shields.io/crates/msrv/papermux-laravel)](#compatibility)
 [![License: MIT](https://img.shields.io/crates/l/papermux-laravel)](LICENSE)
 
-Extract Markdown from a file, bytes, an upload or a Laravel storage disk. Inject **one service** into HTTP handlers, queue jobs and console commands. Change the driver without rewriting the extraction call, and test the same code without reading a document.
+Extract Markdown or structured documents from a file, bytes, an upload or a Laravel storage disk. Inject **one service** into HTTP handlers, queue jobs and console commands. Change the driver without rewriting the extraction call, and test the same code without reading a document.
 
-PaperMux v0.1 runs [AnyDoc](https://github.com/firecrawl/anydoc) locally by default. It adds consistent input limits, bounded concurrency, deadlines and typed errors. It does **not** send documents to a hosted extraction service, perform OCR or offer outputs other than Markdown. Use it for [trusted or controlled workloads](#security-and-operational-limits).
+PaperMux runs [AnyDoc](https://github.com/firecrawl/anydoc) locally by default, without native libraries. [LiteParse](https://github.com/run-llama/liteparse) is an optional second engine for PDFs that need pages and positions. PaperMux adds consistent input limits, bounded concurrency, deadlines and typed errors. It does **not** send documents to a hosted extraction service or perform OCR. Use it for [trusted or controlled workloads](#security-and-operational-limits).
+
+> **Unreleased:** this page describes v0.2, which is not on crates.io yet. The released [0.1.0](https://crates.io/crates/papermux-laravel/0.1.0) extracts Markdown only, with AnyDoc or your own drivers. The quick start works with both. Coming from 0.1.0? Read the [upgrade guide](UPGRADE.md).
 
 ## Why not call a parser crate directly?
 
@@ -83,6 +85,37 @@ cargo generate-lockfile
 cargo run --locked -- document:markdown report.docx
 ```
 
+## Choose your drivers
+
+| Installation | PaperMux dependency | `PAPERMUX_DRIVER` | PDFium |
+| --- | --- | --- | --- |
+| Default: AnyDoc | No extra settings | `anydoc`, already the default | Not needed |
+| AnyDoc and LiteParse | `features = ["liteparse"]` | `anydoc` unless you change it | Needed to use LiteParse |
+| LiteParse only | `default-features = false, features = ["liteparse"]` | Must be `liteparse` | Needed to boot |
+| Your own drivers only | `default-features = false` | Must be your driver's name | Not needed |
+
+Stay with the default unless you need one of these:
+
+- **PDFs as structured documents, or positions on the page.** Only LiteParse has them.
+- **PDFs with some empty pages.** AnyDoc rejects a PDF when it finds pages that need OCR. LiteParse returns the text that is there.
+- **A PDF whose lists or tables AnyDoc reads badly.** Compare both on your own documents.
+
+Until v0.2 is released, the `liteparse` feature needs a Git dependency:
+
+```toml
+papermux-laravel = { git = "https://github.com/impruthvi/papermux-laravel", features = ["liteparse"] }
+```
+
+Before you deploy it, read [LiteParse and PDFium](LITEPARSE.md): offline builds, where the library goes, what is checked at boot, tested platforms and the licences to ship.
+
+With both installed, choose LiteParse for one extraction. The next one uses the default again:
+
+```rust
+let permit = mux.file("permit.pdf").driver("liteparse").markdown().await?;
+```
+
+PaperMux never switches drivers by itself, whatever fails. In a build without AnyDoc the default driver is still `anydoc`, so the application does not boot until you set another. Cargo combines the features that all your dependencies ask for; run `cargo tree -e features -i papermux-laravel` if a driver is unexpectedly present.
+
 ## Extract Markdown
 
 The same `Inject<PaperMux>` works in a handler or a job's `handle` method. These calls show the four sources, given a local file, a `Vec<u8>`, a Laravel `UploadedFile` and a configured `documents` disk:
@@ -96,7 +129,7 @@ let uploaded = mux.upload(file).markdown().await?;
 let stored = mux.disk("documents", "reports/17").format(InputFormat::Docx).markdown().await?;
 ```
 
-Reads start when you await `markdown()`. Bytes require a format. Otherwise, PaperMux uses the case-insensitive filename extension unless you set `.format(...)`. The hint is not proof: PaperMux checks signatures and AnyDoc can distinguish some formats inside the same container. Neither upload MIME types nor storage content types decide which parser runs.
+Reads start when you await `markdown()` or [`document()`](#extract-structured-documents). Bytes require a format. Otherwise, PaperMux uses the case-insensitive filename extension unless you set `.format(...)`. The hint is not proof: PaperMux checks signatures and AnyDoc can distinguish some formats inside the same container. Neither upload MIME types nor storage content types decide which parser runs.
 
 Laravel manages the upload's temporary file. Pass `file.clone()` if you still need the handle. Set Laravel's multipart limit separately: it applies to the whole form before your handler runs. For disks, Laravel resolves the name and opens the object stream. Only local disks have been tested.
 
@@ -106,7 +139,7 @@ See the [multipart handler](tests/upload_extraction.rs), [disk configuration](te
 
 ### Supported formats
 
-The default driver was tested with [synthetic fixtures](tests/fixtures/README.md) for these `InputFormat` variants:
+AnyDoc was tested with [synthetic fixtures](tests/fixtures/README.md) for these `InputFormat` variants:
 
 | Documents | Formats |
 | --- | --- |
@@ -115,11 +148,29 @@ The default driver was tested with [synthetic fixtures](tests/fixtures/README.md
 | Presentations | `Pptx`, `Ppt`, `Odp` |
 | Books and text PDFs | `Epub`, `Pdf` |
 
-For PDFs, only the text layer is extracted. `NeedsOcr` means AnyDoc flagged pages without extractable text, which can include blank pages. LiteParse instead returns `NoExtractableText` when a completely processed PDF has no text, which can mean blank or scanned, and `ExtractionFailed` when any page fails or the PDF exceeds 1,000 pages. LiteParse also returns PDFs as structured documents with `.document()`, keeping empty pages at their original numbers. There is no automatic fallback. CSV and RTF parsing can return partial results for damaged input. Formatting and fidelity depend on the driver and document.
+LiteParse reads `Pdf` only. With either driver, only a PDF's text layer is extracted. CSV and RTF parsing can return partial results for damaged input. Formatting and fidelity depend on the driver and document.
+
+## Extract structured documents
+
+`document()` returns typed headings, paragraphs, lists and tables instead of Markdown:
+
+```rust
+use papermux_laravel::Content;
+
+let document = mux.file("report.docx").document().await?;
+match &document.content {
+    Content::Continuous(blocks) => println!("{} blocks", blocks.len()),
+    Content::Paginated(pages) => println!("{} pages", pages.len()),
+}
+```
+
+AnyDoc returns continuous content without pages or positions, for every format except PDF. LiteParse returns PDFs as numbered pages, with positions where they are reliable. A `Document` serializes to JSON with `serde`, but its shape is not a storage format.
+
+Calling both `markdown()` and `document()` parses the document twice. Text is plain, and some structure is inferred or lost. The [crate documentation](src/lib.rs) covers this under *Structured documents*: pages, positions, tables, known losses and the JSON shape. Until v0.2 is on docs.rs, read it with `cargo doc -p papermux-laravel --no-deps --open`.
 
 ## Configuration
 
-The provider discovers `PaperMuxConfig`. No PaperMux environment settings are required for the default installation.
+The provider discovers `PaperMuxConfig`. No PaperMux environment settings are required for the default installation. LiteParse has no settings of its own; PDFium is found through [`PDFIUM_LIB_PATH`](LITEPARSE.md#deploy-pdfium).
 
 | Environment variable | Default | Purpose |
 | --- | ---: | --- |
@@ -129,9 +180,9 @@ The provider discovers `PaperMuxConfig`. No PaperMux environment settings are re
 | `PAPERMUX_MAX_WAITING` | `16` | Waiting places per driver; zero disables waiting |
 | `PAPERMUX_TIMEOUT_SECONDS` | `60` | Total budget in whole seconds |
 
-Override fields with `config.section_mut::<PaperMuxConfig>()` in `with_config`. Set custom slot counts in `driver_slots` by registered name. Invalid registrations, unknown or unavailable defaults, zero slots, zero input limits and invalid timeouts prevent startup.
+Override fields with `config.section_mut::<PaperMuxConfig>()` in `with_config`. Set custom slot counts in `driver_slots` by registered name. The names `anydoc` and `liteparse` are reserved. Invalid registrations, unknown or unavailable defaults, zero slots, zero input limits, invalid timeouts and a LiteParse default without PDFium prevent startup.
 
-## Drivers and typed options
+## Custom drivers and typed options
 
 Implement `Driver` to receive bounded bytes and the resolved format, not paths or storage credentials. This small example turns each physical CSV line into a list item. For CSV with quoted fields and multi-line records, use the [complete example](examples/custom_driver.rs).
 
@@ -164,7 +215,7 @@ Import `papermux_laravel::RegistersDrivers` and add this callback to the applica
 .with_services(|app| { app.papermux_drivers().add("lines", Lines); })
 ```
 
-In an async function returning `Result`, discover support without opening a document. A named override applies only to this extraction; the next call still uses the configured default.
+In an async function returning `Result`, discover support without opening a document:
 
 ```rust
 use papermux_laravel::Capability;
@@ -177,11 +228,13 @@ let list = mux.bytes(b"Port,Count\nBay,3\n".to_vec(), InputFormat::Csv)
     .markdown().await?;
 ```
 
-Omitted options use the driver's `Default`. AnyDoc takes `()`. Incompatible types or values rejected by `Driver::validate` return `InvalidOptions` before reading. Unknown drivers and unsupported formats also fail before reading. Markdown is the only capability in v0.1.
+Omitted options use the driver's `Default`. AnyDoc takes `()`. Incompatible types or values rejected by `Driver::validate` return `InvalidOptions` before reading. Unknown drivers, unsupported formats and unsupported operations also fail before reading.
+
+A driver registered with `add` offers Markdown only. Implement `DocumentDriver` and register with `add_document_driver` to offer structured documents too.
 
 Move expensive parsing to `laravel::task::spawn_blocking`, check `input.check_deadline()?` inside the closure just before parsing and await the task. Do not detach work from the driver. See the complete example for validation and blocking-thread panic propagation.
 
-**Custom only:** replace the PaperMux dependency with the following and set `PAPERMUX_DRIVER=lines` after registering `Lines`. Without a usable default, real application boot fails. Check `cargo tree` for feature unification if another dependency also enables PaperMux.
+**Custom only:** replace the PaperMux dependency with the following and set `PAPERMUX_DRIVER=lines` after registering `Lines`.
 
 ```toml
 papermux-laravel = { version = "0.1", default-features = false }
@@ -203,7 +256,7 @@ fake.assert_extracted(ExpectedExtraction::file("missing.docx"))
     .assert_all_extracted();
 ```
 
-Each programmed result answers one matching request. Unexpected extractions fail the test. Use `fails` for typed errors, `supporting` to restrict the default and `with_driver` to declare named support. With no usable engine, call `app.swap(PaperMux::fake())` in the test factory **before boot**, then resolve it in the test. See [fake examples](tests/fake.rs).
+Use `returns_document(expected, document)` and `expected.document()` for structured documents. Each programmed result answers one matching request. Unexpected extractions fail the test. Use `fails` for typed errors, `supporting` and `supporting_documents` to restrict the default, and `with_driver` or `with_document_driver` to declare named support. With no usable engine, call `app.swap(PaperMux::fake())` in the test factory **before boot**, then resolve it in the test. See [fake examples](tests/fake.rs).
 
 ## Errors and resource limits
 
@@ -219,21 +272,31 @@ match mux.file("report.pdf").max_input_bytes(5 * 1024 * 1024).markdown().await {
 }
 ```
 
-`SourceMissing` indicates a missing file or disk object. `SourceUnreadable` covers failed reads, including an upload whose temporary file has disappeared. `InvalidInput` covers missing hints and detectable contradictions, `UnsupportedFormat` an unsupported extension or driver format, and `InvalidDocument` a parser-reported invalid document. See [all error variants and statuses](src/error.rs).
+`SourceMissing` indicates a missing file or disk object. `SourceUnreadable` covers failed reads, including an upload whose temporary file has disappeared. `InvalidInput` covers missing hints and detectable contradictions, `UnsupportedFormat` an unsupported extension or driver format, `UnsupportedCapability` a format the driver reads but not as a structured document, and `InvalidDocument` a parser-reported invalid document. See [all error variants and statuses](src/error.rs).
+
+A PDF without text is reported by what the engine knows:
+
+- `NeedsOcr` (AnyDoc) lists the pages it flags as needing OCR, even if other pages have text. It can include blank pages.
+- `NoExtractableText` (LiteParse) means that the whole PDF was read and has no text. It can be blank or scanned.
+- `ExtractionFailed` (LiteParse) covers a page that cannot be processed and PDFs over 1,000 pages. You never get the pages that did work.
+
+Nothing is retried with another driver or with OCR.
+
+Three limits apply to every extraction:
 
 - **Size (413):** a request can lower the application ceiling, never raise it. A reported size above the limit can trigger `InputTooLarge` before reading, even if overstated. In-memory bytes over the limit fail before taking a slot or a place in the queue. During reads, exactly the limit is allowed; overflow fails even with missing or understated metadata.
-- **Overload (503):** each driver has a pool shared by the application, not by the whole deployment. Custom drivers start with one slot each. LiteParse has one fixed slot for the whole process. Waiting is FIFO; a full queue returns `Overloaded` immediately. Cancelled or expired waiters leave the queue. PaperMux reserves a slot before reading, but bytes supplied by callers and Laravel's upload handling already cost resources.
-- **Deadline (504):** one clock starts on first poll, covering queuing, reading and parsing. `Timeout` stops the caller's wait. Active work may continue and keeps its slot until completion or unwind. Late results are discarded. PaperMux never retries automatically.
+- **Overload (503):** each driver has a pool shared by the application, not by the whole deployment. Custom drivers start with one slot each. LiteParse has one fixed slot for the whole process, even if it runs [several applications](https://docs.rs/papermux-laravel/latest/papermux_laravel/#capacity). Waiting is FIFO; a full queue returns `Overloaded` immediately. Cancelled or expired waiters leave the queue. PaperMux reserves a slot before reading, but bytes supplied by callers and Laravel's upload handling already cost resources.
+- **Deadline (504):** one clock starts on first poll, covering queuing, reading and parsing. `Timeout` stops the caller's wait, not the parser, which cannot be stopped inside the process. Active work may continue and keeps its slot until completion or unwind. Late results are discarded.
 
 ## Security and operational limits
 
-Extraction runs **in process**, without a sandbox, hard cancellation or crash isolation. Limits apply **before decompression**. Neither the input ceiling nor slot counts bound decompressed memory or total parser memory. Do not rely on them to safely process arbitrary hostile documents. Authorize access to paths and disk keys, and treat extracted Markdown as untrusted when rendering it.
+Extraction runs **in process**, without a sandbox, hard cancellation or crash isolation. Limits apply **before decompression**. Neither the input ceiling nor slot counts bound decompressed memory or total parser memory. Do not rely on them to safely process arbitrary hostile documents. Authorize access to paths and disk keys, and treat extracted text as untrusted when rendering it.
 
 An unwinding panic during driver extraction can become `ParserPanicked` (500). The host panic hook runs first and may print payloads. PaperMux discards upstream messages and panic payloads from its extraction errors; it cannot control third-party logs, hooks or custom drivers. Use non-sensitive driver and option names in diagnostics. Process aborts, memory exhaustion and native crashes are not contained.
 
 ## Deployment
 
-Build your application with its own lockfile. Deploy the release executable, normal Laravel configuration and access to the intended sources. The default driver needs no PDFium, LibreOffice, OCR software, extraction credentials or outbound extraction service. Storage and other application services can have their own requirements.
+Build your application with its own lockfile. Deploy the release executable, normal Laravel configuration and access to the intended sources. The default driver needs no PDFium, LibreOffice, OCR software, extraction credentials or outbound extraction service. Storage and other application services can have their own requirements. LiteParse needs [PDFium beside the executable or in `PDFIUM_LIB_PATH`](LITEPARSE.md#deploy-pdfium), and [licence files](LITEPARSE.md#licences-to-ship) if you distribute the result.
 
 <details>
 <summary>Reproduce the quick start in Docker</summary>
@@ -270,12 +333,11 @@ PaperMux targets one Laravel Rust minor during beta, currently **0.4** with fram
 
 | Evidence | Platform | Rust | Laravel Rust | Coverage |
 | --- | --- | --- | --- | --- |
-| [Hosted CI, `03ae5c1`](https://github.com/impruthvi/papermux-laravel/actions/runs/50356189488) | Linux and macOS | 1.99.0 and stable (1.100.1) | 0.4.0 | Default and no defaults |
-| Same run | Linux | Stable | 0.4.0 | Explicit `anydoc`, all features, formatting, Clippy, rustdoc; separate compatible-patch job |
-| Local | macOS 27 ARM64 | 1.100.1 | 0.4.0 | All four feature selections and quick start |
-| Local Docker | Debian 12 ARM64 | 1.100.1 | 0.4.0 | Default release command, AnyDoc 0.2.5 |
+| [Hosted CI, `c7d44d8`](https://github.com/impruthvi/papermux-laravel/actions/runs/52273028873) | Linux x86_64, Linux ARM64, macOS ARM64 | 1.99.0 and stable (1.101.0) | 0.4.0 | All four driver selections, with and without PDFium |
+| Same run | Linux x86_64 | Stable | 0.4.0 | Formatting, Clippy, rustdoc, package contents; separate compatible-patch job |
+| Local Docker, v0.1.0 | Debian 12 ARM64 | 1.100.1 | 0.4.0 | Default release command, AnyDoc 0.2.5 |
 
-The patch job resolves the latest compatible 0.4.x; it resolved 0.4.0 in this run. Later patches, Windows and Laravel Cloud staging are unverified. Hosted results apply only to the linked revision.
+The patch job resolves the latest compatible 0.4.x; it resolved 0.4.0 in this run. Later patches are unverified. Windows and Laravel Cloud are provisional: neither has been tested. Hosted results apply only to the linked revision.
 
 ## Development and testing
 
@@ -301,10 +363,12 @@ LiteParse has its own checks, which provision PDFium for a native Linux x86_64, 
 bash .github/check-features.sh aarch64-apple-darwin both
 ```
 
+The scripts, `.github/` and the workflow are in the [repository](https://github.com/impruthvi/papermux-laravel), not in the published crate. To change the pinned LiteParse, follow [these checks](LITEPARSE.md#upgrade-liteparse).
+
 Repeat on Rust 1.99.0 and stable. To reproduce the patch job in a disposable checkout, run `cargo update -p laravel-rust` **before** fetching and enabling offline mode, then use `latest-0.4` instead of `baseline`. See `.github/workflows/ci.yml` in the repository for the full build and lint matrix. Offline mode prevents Cargo downloads; it is not a network sandbox.
 
 ## Credits and license
 
-PaperMux is an independent project inspired by [Parsel PHP](https://github.com/shipfastlabs/parsel) by Shipfastlabs. It is not affiliated with or endorsed by Shipfastlabs. [AnyDoc](https://github.com/firecrawl/anydoc) provides the built-in extraction engine.
+PaperMux is an independent project inspired by [Parsel PHP](https://github.com/shipfastlabs/parsel) by Shipfastlabs. It is not affiliated with or endorsed by Shipfastlabs. [AnyDoc](https://github.com/firecrawl/anydoc) provides the default extraction engine, and [LiteParse](https://github.com/run-llama/liteparse), under the Apache License 2.0, the optional one for PDFs.
 
 Original PaperMux work is licensed under the [MIT License](LICENSE). See [fixture provenance](tests/fixtures/README.md) for test documents and embedded resources.

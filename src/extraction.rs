@@ -168,7 +168,8 @@ impl PaperMux {
     /// Discovery reads no document and runs no parser: it asks the driver's
     /// own declaration, the same one every extraction is checked against
     /// before its source is read. An extraction PaperMux reports unsupported
-    /// fails with [`UnsupportedFormat`](PaperMuxError::UnsupportedFormat)
+    /// fails with [`UnsupportedFormat`](PaperMuxError::UnsupportedFormat) or
+    /// [`UnsupportedCapability`](PaperMuxError::UnsupportedCapability)
     /// instead of reaching the driver.
     ///
     /// ```no_run

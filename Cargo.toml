@@ -10,7 +10,7 @@ readme = "README.md"
 keywords = ["laravel", "markdown", "document", "extraction", "anydoc"]
 categories = ["text-processing", "parser-implementations"]
 include = [
-    "/Cargo.lock", "/LICENSE", "/README.md", "/assets/icon.svg",
+    "/Cargo.lock", "/LICENSE", "/README.md", "/UPGRADE.md", "/LITEPARSE.md", "/assets/icon.svg",
     "/src/*.rs", "/examples/custom_driver.rs", "/tests/*.rs", "/tests/fixtures/**",
 ]
 

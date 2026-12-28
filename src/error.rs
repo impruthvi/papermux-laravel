@@ -84,7 +84,7 @@ pub enum PaperMuxError {
 
     /// Pages of a PDF are scanned or image-only, so their text can only be
     /// recovered by optical character recognition, which the driver does not
-    /// perform. No Markdown is returned, so output missing those pages never
+    /// perform. No output is returned, so output missing those pages never
     /// passes as complete.
     ///
     /// PaperMux reports this only when the engine does, and does not retry,

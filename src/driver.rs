@@ -253,7 +253,10 @@ pub trait Driver: Send + Sync + 'static {
     ) -> impl Future<Output = Result<String, PaperMuxError>> + Send;
 }
 
-/// Opt in through [`Drivers::add_document_driver`] to offer both operations.
+/// A [`Driver`] that also extracts structured documents.
+///
+/// Opt in through [`Drivers::add_document_driver`] to offer both operations;
+/// see [the example](crate#structured-documents-from-custom-drivers).
 pub trait DocumentDriver: Driver {
     /// Declare support without I/O, for formats accepted by [`Driver::supports`].
     fn supports_document(&self, format: InputFormat) -> bool;
@@ -584,8 +587,8 @@ impl<T> Future for PanicBoundary<'_, T> {
 /// [`PaperMuxError::InvalidConfiguration`]: it never replaces another
 /// driver.
 ///
-/// With the `anydoc` feature enabled, the registry starts with the built-in
-/// `anydoc` driver.
+/// The registry starts with the built-in drivers whose Cargo features are
+/// enabled: `anydoc`, which is by default, and `liteparse`.
 pub struct Drivers {
     registered: Vec<Arc<Registered>>,
     problems: Vec<ConfigurationProblem>,
@@ -612,8 +615,8 @@ impl Drivers {
     /// Registers Markdown only, even if the driver implements [`DocumentDriver`].
     ///
     /// A name is 1 to 64 lowercase ASCII letters, digits, `-` and `_`,
-    /// starting with a letter or digit. Built-in names such as `anydoc` are
-    /// reserved.
+    /// starting with a letter or digit. The built-in names `anydoc` and
+    /// `liteparse` are reserved, whether or not their features are enabled.
     pub fn add(&mut self, name: impl Into<String>, driver: impl Driver) -> &mut Self {
         self.register(Registered::markdown_only(name.into(), driver))
     }
