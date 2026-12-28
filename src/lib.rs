@@ -315,7 +315,7 @@
 //! Without default features, PaperMux depends on no engine:
 //!
 //! ```toml
-//! papermux-laravel = { git = "https://github.com/impruthvi/papermux-laravel", default-features = false }
+//! papermux-laravel = { version = "0.2", default-features = false }
 //! ```
 //!
 //! The default driver is still `anydoc`, which is then not compiled in, so

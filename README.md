@@ -12,7 +12,7 @@ Extract Markdown or structured documents from a file, bytes, an upload or a Lara
 
 PaperMux runs [AnyDoc](https://github.com/firecrawl/anydoc) locally by default, without native libraries. [LiteParse](https://github.com/run-llama/liteparse) is an optional second engine for PDFs that need pages and positions. PaperMux adds consistent input limits, bounded concurrency, deadlines and typed errors. It does **not** send documents to a hosted extraction service or perform OCR. Use it for [trusted or controlled workloads](#security-and-operational-limits).
 
-> **Unreleased:** this page describes v0.2, which is not on crates.io yet. It needs **Laravel Rust 0.7**. The released [0.1.0](https://crates.io/crates/papermux-laravel/0.1.0) needs Laravel Rust 0.4 and extracts Markdown only, with AnyDoc or your own drivers. If your application is on 0.4, stay on 0.1.0 and follow [its own README](https://github.com/impruthvi/papermux-laravel/blob/v0.1.0/README.md) until you upgrade the framework. Then read the [upgrade guide](UPGRADE.md).
+> **v0.2 needs Laravel Rust 0.7.** If your application is on Laravel Rust 0.4, stay on PaperMux 0.1.0 and follow [its own README](https://github.com/impruthvi/papermux-laravel/blob/v0.1.0/README.md) until you upgrade the framework. Then read the [upgrade guide](UPGRADE.md).
 
 ## Why not call a parser crate directly?
 
@@ -37,11 +37,11 @@ cargo new --bin --vcs none paper-demo
 cd paper-demo
 ```
 
-Add these entries under the existing `[dependencies]` in the application's `Cargo.toml`. Until v0.2 is released, PaperMux needs a Git dependency; version `0.1` does not work with Laravel Rust 0.7.
+Add these entries under the existing `[dependencies]` in the application's `Cargo.toml`.
 
 ```toml
 laravel-rust = { version = "0.7.0", default-features = false }
-papermux-laravel = { git = "https://github.com/impruthvi/papermux-laravel" }
+papermux-laravel = "0.2"
 ```
 
 ### Register the provider and inject the service
@@ -103,7 +103,7 @@ Stay with the default unless you need one of these:
 For example, to add LiteParse to the quick start's dependency:
 
 ```toml
-papermux-laravel = { git = "https://github.com/impruthvi/papermux-laravel", features = ["liteparse"] }
+papermux-laravel = { version = "0.2", features = ["liteparse"] }
 ```
 
 Before you deploy it, read [LiteParse and PDFium](LITEPARSE.md): offline builds, where the library goes, what is checked at boot, tested platforms and the licences to ship.
@@ -166,7 +166,7 @@ match &document.content {
 
 AnyDoc returns continuous content without pages or positions, for every format except PDF. LiteParse returns PDFs as numbered pages, with positions where they are reliable. A `Document` serializes to JSON with `serde`, but its shape is not a storage format.
 
-Calling both `markdown()` and `document()` parses the document twice. Text is plain, and some structure is inferred or lost. The [crate documentation](src/lib.rs) covers this under *Structured documents*: pages, positions, tables, known losses and the JSON shape. Until v0.2 is on docs.rs, read it with `cargo doc -p papermux-laravel --no-deps --open`.
+Calling both `markdown()` and `document()` parses the document twice. Text is plain, and some structure is inferred or lost. The [crate documentation](https://docs.rs/papermux-laravel/latest/papermux_laravel/#structured-documents) covers pages, positions, tables, known losses and the JSON shape.
 
 ## Configuration
 
@@ -237,7 +237,7 @@ Move expensive parsing to `laravel::task::spawn_blocking`, check `input.check_de
 **Custom only:** replace the PaperMux dependency with the following and set `PAPERMUX_DRIVER=lines` after registering `Lines`.
 
 ```toml
-papermux-laravel = { git = "https://github.com/impruthvi/papermux-laravel", default-features = false }
+papermux-laravel = { version = "0.2", default-features = false }
 ```
 
 ## Testing with `PaperMux::fake()`
@@ -333,7 +333,7 @@ PaperMux supports one Laravel Rust minor at a time during beta, with framework d
 
 | PaperMux | Laravel Rust | Rust |
 | --- | --- | --- |
-| 0.2 (unreleased) | 0.7 | 1.99 or newer |
+| 0.2 | 0.7 | 1.99 or newer |
 | 0.1.0 | 0.4 | 1.99 or newer |
 
 Cargo treats each 0.x minor of the framework as incompatible, so other combinations put two copies of it in your application, and it does not compile.

@@ -2,9 +2,6 @@
 
 ## From 0.1.0 to 0.2
 
-v0.2 is not on crates.io yet. This guide compares the main branch with the
-`v0.1.0` tag.
-
 > **v0.2 needs Laravel Rust 0.7.** PaperMux 0.1.0 needs Laravel Rust 0.4. If your
 > application is on Laravel Rust 0.4, stay on PaperMux 0.1.0 until you upgrade the
 > framework.
@@ -18,12 +15,12 @@ version works with 0.5 or 0.6. Move both dependencies together:
    guide](https://github.com/laravel/rust-framework/blob/v0.7.0/docs/upgrade.md).
    From 0.4, apply its sections for v0.5.0, v0.6.0 and v0.7.0 in that order. It
    covers your own code: models, migrations, queues, authentication and more.
-2. Change both entries in `Cargo.toml`. Until v0.2 is on crates.io, PaperMux is a
-   Git dependency. Keep the features you already use on either entry.
+2. Change both entries in `Cargo.toml`. Keep the features you already use on
+   either entry.
 
    ```toml
    laravel-rust = { version = "0.7.0", default-features = false }
-   papermux-laravel = { git = "https://github.com/impruthvi/papermux-laravel" }
+   papermux-laravel = "0.2"
    ```
 
 3. Run `cargo tree -i laravel-rust`. It must find one version. If it reports that
@@ -86,8 +83,8 @@ Drivers registered with `Drivers::add` compile and work as before, and offer
 Markdown only. Nothing changes until you opt in to structured documents:
 implement `DocumentDriver` beside `Driver` and register the driver with
 `add_document_driver` instead of `add`. Implementing the trait alone changes
-nothing. The [crate documentation](src/lib.rs) has an example under *Structured
-documents from custom drivers*.
+nothing. The crate documentation has [an
+example](https://docs.rs/papermux-laravel/latest/papermux_laravel/#structured-documents-from-custom-drivers).
 
 ### Tests with the fake
 
